@@ -79,6 +79,7 @@ export default function AdminUploadsPage() {
     void loadUploads();
   }, [loadUploads]);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [hiddenIds, setHiddenIds] = useState<string[]>([]);
 
   async function reviewUpload(
     uploadId: string,
@@ -129,7 +130,62 @@ export default function AdminUploadsPage() {
       setReviewingId(null);
     }
   }
+async function hideUpload(uploadId: string) {
+    if (reviewingId !== null) return;
 
+    if (
+      !window.confirm(
+        "이 덱의 공개를 중지하시겠습니까?\n공개 파일도 제거되며 일반 사용자가 다운로드할 수 없게 됩니다."
+      )
+    ) {
+      return;
+    }
+
+    setReviewingId(uploadId);
+
+    try {
+      const { data, error: sessionError } =
+        await supabase.auth.getSession();
+
+      if (sessionError || !data.session?.access_token) {
+        throw new Error("관리자 계정으로 로그인해 주세요.");
+      }
+
+      const response = await fetch("/api/admin/uploads/hide", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${data.session.access_token}`,
+        },
+        body: JSON.stringify({ uploadId }),
+      });
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(
+          result.error || "덱 공개 중지에 실패했습니다."
+        );
+      }
+
+      setHiddenIds((previous) =>
+        previous.includes(uploadId)
+          ? previous
+          : [...previous, uploadId]
+      );
+
+      window.alert(result.message || "덱 공개가 중지되었습니다.");
+      await loadUploads();
+    } catch (error) {
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : "공개 중지 중 오류가 발생했습니다."
+      );
+    } finally {
+      setReviewingId(null);
+    }
+  }
   return (
     <main className="min-h-screen bg-[#F3F4F6] px-4 py-10 text-gray-900">
       <div className="mx-auto max-w-5xl">
@@ -218,7 +274,11 @@ export default function AdminUploadsPage() {
                       </div>
 
                       <span className="rounded-lg bg-gray-100 px-3 py-2 text-sm font-medium text-gray-700">
-                        {statusNames[upload.status] || upload.status}
+{hiddenIds.includes(upload.id)
+  ? "공개 중지됨"
+  : upload.status === "published"
+    ? "공개 처리 이력"
+    : statusNames[upload.status] || upload.status}
                       </span>
                     </div>
 
@@ -266,6 +326,22 @@ export default function AdminUploadsPage() {
     </button>
   </div>
 )}
+                    {upload.status === "published" &&
+  upload.published_deck_id &&
+  !hiddenIds.includes(upload.id) && (
+    <div className="mt-5 border-t border-gray-100 pt-4">
+      <button
+        type="button"
+        onClick={() => void hideUpload(upload.id)}
+        disabled={reviewingId !== null}
+        className="rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {reviewingId === upload.id
+          ? "공개 중지 중..."
+          : "공개 중지"}
+      </button>
+    </div>
+  )}
                   </article>
                 ))}
               </div>
