@@ -414,7 +414,6 @@ export default function UploadPage() {
               </div>
             )}
             <p className="mt-3 text-center text-xs text-gray-500">
-              <p className="mt-3 text-center text-xs text-gray-500">
               업로드된 덱은 파일 형식 검사를 받습니다.
               공개 여부는 검사 결과와 운영 정책에 따라 결정됩니다.
             </p>
