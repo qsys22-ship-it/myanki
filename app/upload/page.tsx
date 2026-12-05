@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@supabase/supabase-js";
 
@@ -38,9 +38,15 @@ export default function UploadPage() {
   const [file, setFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [agreed, setAgreed] = useState(false);
-const [uploading, setUploading] = useState(false);
-const [uploadError, setUploadError] = useState("");
-  const [uploadSuccess, setUploadSuccess] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const submittingRef = useRef(false);
+  const [uploadResult, setUploadResult] = useState<{
+    title: string;
+    published: boolean;
+    deckId: string | null;
+  } | null>(null);
+
   useEffect(() => {
     let active = true;
 
@@ -61,107 +67,126 @@ const [uploadError, setUploadError] = useState("");
     file !== null &&
     file.name.toLowerCase().endsWith(".apkg") &&
     file.size <= 50 * 1024 * 1024;
-async function handleUpload() {
-  if (uploading) return;
 
-  setUploadError("");
-setUploadSuccess("");
-  if (!validFile || !file || title.trim().length < 2 || !category || !agreed) {
-    setUploadError("제목, 카테고리, 파일, 저작권 동의를 확인해 주세요.");
-    return;
-  }
+  async function handleUpload() {
+    if (submittingRef.current || uploadResult) return;
 
-  setUploading(true);
+    setUploadError("");
 
-  try {
-    const { data: { session }, error } = await supabase.auth.getSession();
-
-    if (error || !session?.access_token) {
-      setUploadError("로그인 정보가 만료되었습니다. 다시 로그인해 주세요.");
+    if (!validFile || !file || title.trim().length < 2 || !category || !agreed) {
+      setUploadError("제목, 카테고리, 파일, 저작권 동의를 확인해 주세요.");
       return;
     }
 
-    const prepareResponse = await fetch("/api/upload/prepare", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${session.access_token}`,
-  },
-  body: JSON.stringify({
-    title: title.trim(),
-    description: description.trim(),
-    category,
-    fileName: file.name,
-    fileSize: file.size,
-    copyrightConfirmed: agreed,
-  }),
-});
+    submittingRef.current = true;
+    setUploading(true);
 
-const prepareData = await prepareResponse.json();
+    try {
+      const {
+        data: { session },
+        error,
+      } = await supabase.auth.getSession();
 
-if (
-  !prepareResponse.ok ||
-  !prepareData.uploadId ||
-  !prepareData.path ||
-  !prepareData.token
-) {
-  throw new Error(
-    prepareData.error || "업로드 준비 요청에 실패했습니다."
-  );
-}
+      if (error || !session?.access_token) {
+        setUploadError("로그인 정보가 만료되었습니다. 다시 로그인해 주세요.");
+        return;
+      }
 
-const { error: storageError } = await supabase.storage
-  .from("apkg-pending")
-  .uploadToSignedUrl(
-    prepareData.path,
-    prepareData.token,
-    file,
-    {
-      contentType: "application/octet-stream",
+      const prepareResponse = await fetch("/api/upload/prepare", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+         body: JSON.stringify({
+          title: title.trim(),
+          description: description.trim(),
+          category,
+          fileName: file.name,
+          fileSize: file.size,
+          copyrightConfirmed: agreed,
+        }),
+      });
+
+      const prepareData = await prepareResponse.json();
+
+      if (
+        !prepareResponse.ok ||
+        !prepareData.uploadId ||
+        !prepareData.path ||
+        !prepareData.token
+      ) {
+        throw new Error(prepareData.error || "업로드 준비 요청에 실패했습니다.");
+      }
+
+      const { error: storageError } = await supabase.storage
+        .from("apkg-pending")
+        .uploadToSignedUrl(prepareData.path, prepareData.token, file, {
+          contentType: "application/octet-stream",
+        });
+
+      if (storageError) {
+        throw new Error(storageError.message || "덱 파일 전송에 실패했습니다.");
+      }
+
+      const completeResponse = await fetch("/api/upload/complete", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ uploadId: prepareData.uploadId }),
+      });
+
+      const completeData = await completeResponse.json();
+
+      if (!completeResponse.ok || completeData.valid !== true) {
+        throw new Error(
+          completeData.error ||
+            completeData.reason ||
+            completeData.message ||
+            "덱 파일 검사에 실패했습니다."
+        );
+      }
+
+      // 서버에서 저장한 실제 업로드 상태와 공개 덱 ID를 확인합니다.
+      // 조회 오류가 나더라도 정상 업로드를 실패로 표시하지 않습니다.
+      const { data: uploadRecord } = await supabase
+        .from("deck_uploads")
+        .select("status, published_deck_id")
+        .eq("id", prepareData.uploadId)
+        .maybeSingle();
+
+      const published = uploadRecord
+        ? uploadRecord.status === "published"
+        : completeData.published === true || completeData.status === "published";
+
+      const possibleDeckId =
+        uploadRecord?.published_deck_id ??
+        completeData.deckId ??
+        completeData.publishedDeckId ??
+        completeData.published_deck_id;
+
+      const deckId =
+        published &&
+        typeof possibleDeckId === "string" &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(possibleDeckId)
+          ? possibleDeckId
+          : null;
+
+      setUploadResult({ title: title.trim(), published, deckId });
+    } catch (error) {
+      setUploadError(
+        error instanceof Error
+          ? error.message
+          : "덱 업로드 중 오류가 발생했습니다."
+      );
+    } finally {
+      submittingRef.current = false;
+      setUploading(false);
     }
-  );
-
-if (storageError) {
-  throw new Error(
-    storageError.message || "덱 파일 전송에 실패했습니다."
-  );
-}
-
-const completeResponse = await fetch("/api/upload/complete", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${session.access_token}`,
-  },
-  body: JSON.stringify({
-    uploadId: prepareData.uploadId,
-  }),
-});
-
-const completeData = await completeResponse.json();
-
-if (!completeResponse.ok || completeData.valid !== true) {
-  throw new Error(
-    completeData.error ||
-    completeData.reason ||
-    completeData.message ||
-    "덱 파일 검사에 실패했습니다."
-  );
-}
-setUploadSuccess(
-  "안키 덱 파일 형식 검사를 통과했습니다. 공개 전 추가 검토가 필요합니다."
-);
-// 다음 단계에서 검사 성공 안내 추가
-  } catch (error) {
-  setUploadError(
-    error instanceof Error
-      ? error.message
-      : "덱 업로드 중 오류가 발생했습니다."
-  );
-  } finally {
-    setUploading(false);
   }
-}
+
   if (checking) {
     return (
       <main className="mx-auto max-w-3xl px-5 py-20 text-center text-gray-500">
@@ -185,6 +210,56 @@ setUploadSuccess(
         >
           로그인하기
         </Link>
+      </main>
+    );
+  }
+
+  if (uploadResult) {
+    return (
+      <main className="min-h-screen bg-gray-50 px-4 py-16">
+        <div className="mx-auto max-w-xl rounded-2xl border border-gray-200 bg-white p-8 text-center shadow-sm sm:p-10">
+          <div
+            aria-hidden="true"
+            className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-green-100 text-3xl font-bold text-green-700"
+          >
+            ✓
+          </div>
+          <h1 className="mt-6 text-2xl font-bold text-gray-900">
+            {uploadResult.published ? "덱이 공개되었습니다!" : "덱 업로드 완료!"}
+          </h1>
+          <p className="mt-3 leading-7 text-gray-600">
+            {uploadResult.published
+              ? "파일 검사를 통과하여 MyAnki에 덱이 공개되었습니다."
+              : "파일 형식 검사를 통과했습니다. 공개 상태는 추가 확인이 필요합니다."}
+          </p>
+          <div className="mt-6 rounded-xl border border-gray-200 bg-gray-50 p-4">
+            <p className="text-xs font-medium text-gray-500">업로드한 덱</p>
+            <p className="mt-2 break-words font-semibold text-gray-900">
+              {uploadResult.title}
+            </p>
+          </div>
+          <div className="mt-7 flex flex-col gap-3">
+            {uploadResult.published && uploadResult.deckId && (
+              <Link
+                href={`/decks/${uploadResult.deckId}`}
+                className="rounded-xl bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700"
+              >
+                공개된 덱 보러 가기
+              </Link>
+            )}
+            <Link
+              href="/"
+              className="rounded-xl border border-gray-300 bg-white px-5 py-3 font-semibold text-gray-700 hover:bg-gray-50"
+            >
+              MyAnki 홈으로 돌아가기
+            </Link>
+          </div>
+          {uploadResult.published && !uploadResult.deckId && (
+            <p className="mt-4 text-sm text-gray-500">
+              덱 상세 링크를 확인하지 못했습니다. 홈에서 덱 제목으로 검색해 주세요.
+            </p>
+          )}
+        </div>
       </main>
     );
   }
@@ -265,31 +340,27 @@ setUploadSuccess(
               안키 덱 파일 <span className="text-red-500">*</span>
             </label>
             <div
-  className={`rounded-xl border-2 border-dashed p-5 transition-colors ${
-    isDragging
-      ? "border-blue-500 bg-blue-50"
-      : "border-gray-200 bg-gray-50"
-  }`}
-  onDragOver={(e) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = "copy";
-    setIsDragging(true);
-  }}
-  onDragLeave={() => {
-    setIsDragging(false);
-  }}
-  onDrop={(e) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const droppedFile = e.dataTransfer.files[0] ?? null;
-    if (droppedFile) {
-      setFile(droppedFile);
-    }
-  }}
->
+              className={`rounded-xl border-2 border-dashed p-5 transition-colors ${
+                isDragging
+                  ? "border-blue-500 bg-blue-50"
+                  : "border-gray-200 bg-gray-50"
+              }`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                const droppedFile = e.dataTransfer.files[0] ?? null;
+                if (droppedFile) setFile(droppedFile);
+              }}
+            >
               <p className="mb-3 text-center text-sm font-medium text-blue-700">
-  📂 안키 덱 파일을 여기에 끌어다 놓으세요
-</p>
+                📂 안키 덱 파일을 여기에 끌어다 놓으세요
+              </p>
               <input
                 id="deck-file"
                 type="file"
@@ -335,25 +406,18 @@ setUploadSuccess(
               {uploading ? "업로드 중..." : "덱 업로드"}
             </button>
             {uploadError && (
-  <div
-    role="alert"
-    className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-center text-sm font-medium text-red-700"
-  >
-    {uploadError}
-  </div>
-)}
-            {uploadSuccess && (
-  <p
-    role="status"
-    className="mt-3 text-center text-sm font-medium text-green-700"
-  >
-    {uploadSuccess}
-  </p>
-)}
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-center text-sm font-medium text-red-700"
+              >
+                {uploadError}
+              </div>
+            )}
             <p className="mt-3 text-center text-xs text-gray-500">
-  업로드된 덱은 비공개 상태로 파일 형식 검사를 받으며,
-  검사에 통과하더라도 즉시 공개되지 않습니다.
-</p>
+              <p className="mt-3 text-center text-xs text-gray-500">
+              업로드된 덱은 파일 형식 검사를 받습니다.
+              공개 여부는 검사 결과와 운영 정책에 따라 결정됩니다.
+            </p>
           </div>
         </div>
       </div>
