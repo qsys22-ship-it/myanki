@@ -18,9 +18,9 @@ type PageProps = {
   params: Promise<{ id: string }>
 }
 
-// Supabase에 저장된 기존 덱 정보를 읽기만 합니다.
-const supabaseUrl = 'https://ypeiixbxmprjubkqjiew.supabase.co'
-const supabaseKey = 'sb_publishable_f3KIoC59edOm1Ro03BVBhw_Y1E-dzTQ'
+// Railway에 설정된 현재 환경의 Supabase 프로젝트를 사용합니다.
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
+const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 
 export default async function DeckDetailPage({ params }: PageProps) {
   const { id } = await params
@@ -96,7 +96,7 @@ export default async function DeckDetailPage({ params }: PageProps) {
   return (
     <div className="min-h-screen bg-[#F3F4F6] text-[#1F2937]">
       <header className="border-b border-gray-200 bg-white">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-5 sm:px-6">
+        <div className="mx-auto max-w-5xl items-center justify-between px-4 py-5 sm:px-6">
           <Link href="/" className="text-2xl font-extrabold text-blue-600">📚 MyAnki</Link>
           <Link href="/" className="text-sm font-medium text-gray-600 hover:text-blue-600">← 덱 목록으로</Link>
         </div>
