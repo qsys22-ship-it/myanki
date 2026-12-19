@@ -54,9 +54,9 @@ export default function Home() {
   useEffect(() => {
     async function loadDecks() {
       try {
-        // 현재 작동 중인 Supabase 공개 연결을 유지합니다.
-        const supabaseUrl = 'https://ypeiixbxmprjubkqjiew.supabase.co'
-        const supabaseKey = 'sb_publishable_f3KIoC59edOm1Ro03BVBhw_Y1E-dzTQ'
+        // Railway 배포 환경에 연결된 Supabase 프로젝트를 사용합니다.
+        const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
+        const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
         const response = await fetch(`${supabaseUrl}/rest/v1/decks?select=*&is_published=eq.true`, {
           headers: { apikey: supabaseKey },
         })
