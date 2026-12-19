@@ -11,7 +11,7 @@ type Deck = {
 }
 
 const categories = [
-  '전체', '영어·영어시험', '일본어·JLPT', '중국어·HSK', '기타 외국어', '공무원',
+  '전체', '영어·외국어', '일본어·JLPT', '중국어', '기타어학', '공무원',
   '경찰·소방', '한국사', '기사·산업기사', '기능사·실무', '전문자격',
   '수능·내신', '초중등', '의학·간호', '대학 전공', '취업·IT', '교양·생활', '기타',
 ]
@@ -23,17 +23,18 @@ function matchesCategory(deck: Deck, selected: string) {
   const text = `${deck.title} ${deck.description || ''} ${category}`.toLowerCase()
   const hasAny = (words: string[]) => words.some(word => text.includes(word))
 
-  // 예전 데이터에 저장된 포괄적인 "외국어" 분류도 덱 제목을 참고합니다.
-  if (selected === '영어·영어시험') {
-    return category === '영어·영어시험' || hasAny(['영어', '영단어', '토익', 'toeic', 'toefl', 'ielts', 'opic', '오픽', 'teps', 'english'])
+  // 새 업로드 카테고리를 우선 적용하고, 기존 분류의 덱도 계속 찾아줍니다.
+  if (selected === '영어·외국어') {
+    return ['영어·외국어', '영어·영어시험'].includes(category) ||
+      hasAny(['영어', '영단어', '토익', 'toeic', 'toefl', 'ielts', 'opic', '오픽', 'teps', 'english'])
   }
   if (selected === '일본어·JLPT') {
-    return hasAny(['일본어', 'jlpt', 'jpt', 'eju', '일본 한자'])
+    return category === '일본어·jlpt' || hasAny(['일본어', 'jlpt', 'jpt', 'eju', '일본 한자'])
   }
-  if (selected === '중국어·HSK') {
-    return hasAny(['중국어', 'hsk', 'tsc', '중국 한자'])
+  if (selected === '중국어') {
+    return ['중국어', '중국어·hsk'].includes(category) || hasAny(['중국어', 'hsk', 'tsc', '중국 한자'])
   }
-  if (selected === '기타 외국어') {
+  if (selected === '기타어학') {
     const otherLanguages = ['기타 외국어', '기타어학', '프랑스어', '독일어', '스페인어', '러시아어', '베트남어', '태국어', '아랍어', '이탈리아어', '포르투갈어', '라틴어', 'topik']
     if (hasAny(otherLanguages)) return true
     return category === '외국어' && !hasAny(['영어', '영단어', '토익', 'toeic', 'toefl', 'ielts', 'opic', '오픽', 'teps', 'english', '일본어', 'jlpt', 'jpt', '중국어', 'hsk'])
