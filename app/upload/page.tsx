@@ -41,6 +41,15 @@ export default function UploadPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const submittingRef = useRef(false);
+  // 같은 업로드 작업을 재시도할 때도 동일한 요청 ID를 유지합니다.
+  // 파일 또는 입력값이 바뀌면 새로운 업로드 작업으로 처리합니다.
+  const uploadRequestRef = useRef<{
+    clientRequestId: string;
+    file: File;
+    title: string;
+    description: string;
+    category: string;
+  } | null>(null);
   const [uploadResult, setUploadResult] = useState<{
     title: string;
     published: boolean;
@@ -92,19 +101,45 @@ export default function UploadPage() {
         return;
       }
 
+      // 같은 파일·입력값으로 재시도하면 서버가 이미 만든 기록을 재사용합니다.
+      const normalizedTitle = title.trim();
+      const normalizedDescription = description.trim();
+      const previousRequest = uploadRequestRef.current;
+      const retryingSameRequest =
+        previousRequest !== null &&
+        previousRequest.file === file &&
+        previousRequest.title === normalizedTitle &&
+        previousRequest.description === normalizedDescription &&
+        previousRequest.category === category;
+
+      const clientRequestId = retryingSameRequest && previousRequest
+        ? previousRequest.clientRequestId
+        : crypto.randomUUID();
+
+      if (!retryingSameRequest) {
+        uploadRequestRef.current = {
+          clientRequestId,
+          file,
+          title: normalizedTitle,
+          description: normalizedDescription,
+          category,
+        };
+      }
+
       const prepareResponse = await fetch("/api/upload/prepare", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${session.access_token}`,
         },
-         body: JSON.stringify({
+        body: JSON.stringify({
           title: title.trim(),
           description: description.trim(),
           category,
           fileName: file.name,
           fileSize: file.size,
           copyrightConfirmed: agreed,
+          clientRequestId,
         }),
       });
 
@@ -126,7 +161,14 @@ export default function UploadPage() {
         });
 
       if (storageError) {
-        throw new Error(storageError.message || "덱 파일 전송에 실패했습니다.");
+        // 이전 전송은 성공했지만 응답을 받지 못한 재시도에서만 409를 허용합니다.
+        // 실제 파일 유효성은 complete API에서 다시 검사합니다.
+        const statusCode = String(
+          (storageError as { statusCode?: string | number }).statusCode ?? ""
+        );
+        if (!(retryingSameRequest && statusCode === "409")) {
+          throw new Error(storageError.message || "덱 파일 전송에 실패했습니다.");
+        }
       }
 
       const completeResponse = await fetch("/api/upload/complete", {
