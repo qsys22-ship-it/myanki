@@ -208,14 +208,11 @@ export async function POST(request: Request) {
       );
     }
 
-    // 자동 공개 시범 운영:
-    // 환경변수가 true이고 관리자 본인이 업로드한 경우에만 적용
-    const autoPublishForAdmin =
-      process.env.ENABLE_AUTO_PUBLISH === "true" &&
-      Boolean(process.env.ADMIN_USER_ID) &&
-      userId === process.env.ADMIN_USER_ID;
+    // 검증된 APKG는 자동 공개합니다. 환경변수로 언제든 중지할 수 있습니다.
+    // 일반 회원 공개는 staging 환경에서 먼저 테스트하세요.
+    const autoPublishEnabled = process.env.ENABLE_AUTO_PUBLISH === "true";
 
-    if (autoPublishForAdmin) {
+    if (autoPublishEnabled) {
       const publicPath = expectedPath;
       let publicUploaded = false;
       let deckId: string | null = null;
@@ -386,7 +383,7 @@ export async function POST(request: Request) {
       }
     }
 
-    // 자동 공개가 꺼져 있거나 일반 회원이면 기존 승인제 유지
+    // 자동 공개가 꺼진 환경에서는 형식 검사 후 공개를 보류합니다.
     const { data: checked, error: checkedError } = await admin
       .from("deck_uploads")
       .update({ status: "format_checked" })
