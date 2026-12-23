@@ -282,12 +282,12 @@ export default function UploadPage() {
           </div>
           <div className="mt-7 flex flex-col gap-3">
             {uploadResult.published && uploadResult.deckId && (
-              <Link
+              <a
                 href={`/decks/${uploadResult.deckId}`}
                 className="rounded-xl bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700"
               >
                 공개된 덱 보러 가기
-              </Link>
+              </a>
             )}
             <Link
               href="/"
