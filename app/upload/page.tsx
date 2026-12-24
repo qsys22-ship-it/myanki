@@ -41,6 +41,7 @@ export default function UploadPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const submittingRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   // 같은 업로드 작업을 재시도할 때도 동일한 요청 ID를 유지합니다.
   // 파일 또는 입력값이 바뀌면 새로운 업로드 작업으로 처리합니다.
   const uploadRequestRef = useRef<{
@@ -405,11 +406,29 @@ export default function UploadPage() {
               </p>
               <input
                 id="deck-file"
+                ref={fileInputRef}
                 type="file"
                 accept=".apkg"
-                onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-                className="w-full text-sm text-gray-700"
+                aria-label="안키 덱 파일 선택"
+                tabIndex={-1}
+                disabled={uploading}
+                onChange={(e) => {
+                  setFile(e.target.files?.[0] ?? null);
+                  // 같은 파일을 다시 선택해도 변경 이벤트가 발생하도록 초기화합니다.
+                  e.currentTarget.value = "";
+                }}
+                className="sr-only"
               />
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="rounded-xl border border-blue-200 bg-white px-5 py-3 text-sm font-semibold text-blue-700 shadow-sm transition hover:border-blue-400 hover:bg-blue-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  📁 내 컴퓨터에서 파일 선택
+                </button>
+              </div>
               <p className="mt-3 text-xs text-gray-500">
                 .apkg 파일만 선택할 수 있어요. 최대 50MB
               </p>
