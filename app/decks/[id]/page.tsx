@@ -1,5 +1,6 @@
 import Link from 'next/link'
 import PreviewSlider from "./PreviewSlider";
+import ReportDeckButton from "./ReportDeckButton";
 export const instant = false
 type Deck = {
   id: number | string
@@ -151,6 +152,16 @@ export default async function DeckDetailPage({ params }: PageProps) {
     다운로드 준비 중
   </button>
 )}
+            </section>
+
+            <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
+              <h2 className="text-lg font-bold">이 덱에 문제가 있나요?</h2>
+              <p className="mt-2 text-sm leading-6 text-gray-600">
+                저작권, 파일 안전성 등 확인이 필요한 내용을 알려주세요.
+              </p>
+              <div className="mt-4">
+                <ReportDeckButton deckId={String(deck.id)} />
+              </div>
             </section>
           </div>
         )}
