@@ -245,14 +245,22 @@ export default function AdminUploadsPage() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadUploads()}
-            disabled={loading || reviewingId !== null}
-            className="rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            {loading ? "불러오는 중..." : "목록 새로고침"}
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <Link
+              href="/admin/reports"
+              className="rounded-xl border border-blue-200 bg-white px-5 py-3 text-sm font-semibold text-blue-700 hover:bg-blue-50"
+            >
+              신고 관리 →
+            </Link>
+            <button
+              type="button"
+              onClick={() => void loadUploads()}
+              disabled={loading || reviewingId !== null}
+              className="rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {loading ? "불러오는 중..." : "목록 새로고침"}
+            </button>
+          </div>
         </div>
 
         {loading ? (
