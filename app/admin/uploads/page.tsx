@@ -50,6 +50,7 @@ export default function AdminUploadsPage() {
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [pendingReportCount, setPendingReportCount] = useState<number | null>(null);
   const [reviewingId, setReviewingId] = useState<string | null>(
     null
   );
@@ -85,8 +86,46 @@ export default function AdminUploadsPage() {
       setUploads(
         Array.isArray(result.uploads) ? result.uploads : []
       );
+
+      // 신고 목록 API는 관리자 권한을 서버에서 검증합니다.
+      // 신고 건수 조회에 실패하더라도 기존 업로드 관리 기능은 유지합니다.
+      try {
+        const reportResponse = await fetch("/api/admin/reports", {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${data.session.access_token}`,
+          },
+          cache: "no-store",
+        });
+        if (!reportResponse.ok) {
+          setPendingReportCount(null);
+        } else {
+          const reportResult: unknown = await reportResponse.json();
+          if (
+            reportResult &&
+            typeof reportResult === "object" &&
+            "reports" in reportResult &&
+            Array.isArray(reportResult.reports)
+          ) {
+            setPendingReportCount(
+              reportResult.reports.filter(
+                (report: unknown) =>
+                  report !== null &&
+                  typeof report === "object" &&
+                  "status" in report &&
+                  report.status === "pending"
+              ).length
+            );
+          } else {
+            setPendingReportCount(null);
+          }
+        }
+      } catch {
+        setPendingReportCount(null);
+      }
     } catch (err) {
       setUploads([]);
+      setPendingReportCount(null);
       setError(
         err instanceof Error
           ? err.message
@@ -250,7 +289,7 @@ export default function AdminUploadsPage() {
               href="/admin/reports"
               className="rounded-xl border border-blue-200 bg-white px-5 py-3 text-sm font-semibold text-blue-700 hover:bg-blue-50"
             >
-              신고 관리 →
+              신고 관리{pendingReportCount !== null ? ` · 최근 대기 ${pendingReportCount}건` : ""} →
             </Link>
             <button
               type="button"
