@@ -55,6 +55,46 @@ export default function AdminUploadsPage() {
     null
   );
 
+  // 관리자 신고 목록은 기존 관리자 API를 이용해 조회합니다.
+  // 업로드 목록과 별도로 갱신하여 화면 전체가 깜빡이지 않도록 합니다.
+  const loadPendingReports = useCallback(async (accessToken: string) => {
+    try {
+      const reportResponse = await fetch("/api/admin/reports", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${accessToken}` },
+        cache: "no-store",
+      });
+
+      if (!reportResponse.ok) {
+        setPendingReportCount(null);
+        return;
+      }
+
+      const reportResult: unknown = await reportResponse.json();
+      if (
+        reportResult &&
+        typeof reportResult === "object" &&
+        "reports" in reportResult &&
+        Array.isArray(reportResult.reports)
+      ) {
+        setPendingReportCount(
+          reportResult.reports.filter(
+            (report: unknown) =>
+              report !== null &&
+              typeof report === "object" &&
+              "status" in report &&
+              report.status === "pending"
+          ).length
+        );
+      } else {
+        setPendingReportCount(null);
+      }
+    } catch {
+      // 신고 건수 조회에 실패하더라도 업로드 관리 기능은 유지합니다.
+      setPendingReportCount(null);
+    }
+  }, []);
+
   const loadUploads = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -87,42 +127,8 @@ export default function AdminUploadsPage() {
         Array.isArray(result.uploads) ? result.uploads : []
       );
 
-      // 신고 목록 API는 관리자 권한을 서버에서 검증합니다.
-      // 신고 건수 조회에 실패하더라도 기존 업로드 관리 기능은 유지합니다.
-      try {
-        const reportResponse = await fetch("/api/admin/reports", {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${data.session.access_token}`,
-          },
-          cache: "no-store",
-        });
-        if (!reportResponse.ok) {
-          setPendingReportCount(null);
-        } else {
-          const reportResult: unknown = await reportResponse.json();
-          if (
-            reportResult &&
-            typeof reportResult === "object" &&
-            "reports" in reportResult &&
-            Array.isArray(reportResult.reports)
-          ) {
-            setPendingReportCount(
-              reportResult.reports.filter(
-                (report: unknown) =>
-                  report !== null &&
-                  typeof report === "object" &&
-                  "status" in report &&
-                  report.status === "pending"
-              ).length
-            );
-          } else {
-            setPendingReportCount(null);
-          }
-        }
-      } catch {
-        setPendingReportCount(null);
-      }
+      await loadPendingReports(data.session.access_token);
+
     } catch (err) {
       setUploads([]);
       setPendingReportCount(null);
@@ -134,11 +140,50 @@ export default function AdminUploadsPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadPendingReports]);
 
   useEffect(() => {
     void loadUploads();
   }, [loadUploads]);
+
+  // 화면을 열어 둔 동안 2분마다 신고 대기 건수만 자동 새로고침합니다.
+  // 백그라운드 탭에서는 불필요한 요청을 보내지 않습니다.
+  useEffect(() => {
+    async function refreshCount() {
+      if (document.visibilityState !== "visible") return;
+
+      try {
+        const { data, error: sessionError } =
+          await supabase.auth.getSession();
+
+        if (sessionError || !data.session?.access_token) {
+          setPendingReportCount(null);
+          return;
+        }
+
+        await loadPendingReports(data.session.access_token);
+      } catch {
+        setPendingReportCount(null);
+      }
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshCount();
+    }, 2 * 60 * 1000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshCount();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [loadPendingReports]);
 
   // 기존 승인 및 반려 기능
   async function reviewUpload(
