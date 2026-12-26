@@ -3,7 +3,11 @@ import "server-only";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Railway의 Node 런타임은 Zstandard를 지원하지만 프로젝트의 @types/node가 구버전일 수 있습니다.
+// @ts-ignore -- 런타임 API는 Node 22.15+에서 제공되며, 타입 정의만 오래된 경우를 위한 호환 처리.
 import { inflateRawSync, zstdDecompressSync } from "node:zlib";
+// Node 22.5+의 내장 SQLite입니다. 현재 프로젝트의 @types/node에는 선언이 없을 수 있습니다.
+// @ts-ignore -- 실제 Railway Node 런타임에서 지원하는 내장 모듈입니다.
 import { DatabaseSync } from "node:sqlite";
 
 // 자동 미리보기는 카드 텍스트를 요약한 이미지입니다.
