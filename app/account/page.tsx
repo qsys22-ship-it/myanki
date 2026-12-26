@@ -13,6 +13,7 @@ const supabase = createClient(
 type UploadRecord = {
   id: string
   title: string
+  description: string | null
   category: string | null
   status: string
   published_deck_id: string | null
@@ -21,6 +22,14 @@ type UploadRecord = {
 
 type DeckVisibility = "public" | "not_public" | "unknown" | "not_published"
 type MyUpload = UploadRecord & { visibility: DeckVisibility }
+
+// 수정 API에서 허용하는 카테고리와 동일하게 유지합니다.
+const EDIT_CATEGORIES = [
+  "영어·외국어", "일본어·JLPT", "중국어", "기타어학", "공무원",
+  "경찰·소방", "한국사", "기사·산업기사", "기능사·실무", "전문자격",
+  "수능·내신", "초중등", "의학·간호", "대학 전공", "취업·IT",
+  "교양·생활", "기타",
+] as const
 
 function statusLabel(upload: MyUpload) {
   if (upload.status === "published") {
@@ -60,6 +69,13 @@ export default function AccountPage() {
 
   const [myUploads, setMyUploads] = useState<MyUpload[]>([])
   const [uploadsError, setUploadsError] = useState("")
+  const [editingUploadId, setEditingUploadId] = useState<string | null>(null)
+  const [editTitle, setEditTitle] = useState("")
+  const [editDescription, setEditDescription] = useState("")
+  const [editCategory, setEditCategory] = useState("")
+  const [editSaving, setEditSaving] = useState(false)
+  const [editError, setEditError] = useState("")
+  const [editNotice, setEditNotice] = useState<{ id: string; text: string } | null>(null)
 
   useEffect(() => {
     let active = true
@@ -88,7 +104,7 @@ export default function AccountPage() {
             .single(),
           supabase
             .from("deck_uploads")
-            .select("id, title, category, status, published_deck_id, created_at")
+            .select("id, title, description, category, status, published_deck_id, created_at")
             .eq("uploader_id", user.id)
             .order("created_at", { ascending: false })
             .limit(50),
@@ -211,6 +227,100 @@ export default function AccountPage() {
       setError("저장 중 오류가 발생했습니다.")
     } finally {
       setSaving(false)
+    }
+  }
+
+  function beginDeckEdit(upload: MyUpload) {
+    if (editSaving || upload.status !== "published" || !upload.published_deck_id) return
+    setEditingUploadId(upload.id)
+    setEditTitle(upload.title ?? "")
+    setEditDescription(upload.description ?? "")
+    // 이전 분류 값이 현재 선택지에 없다면 회원이 직접 새 분류를 고르게 합니다.
+    setEditCategory(EDIT_CATEGORIES.some((category) => category === upload.category) ? upload.category! : "")
+    setEditError("")
+    setEditNotice(null)
+  }
+
+  function cancelDeckEdit() {
+    if (editSaving) return
+    setEditingUploadId(null)
+    setEditError("")
+  }
+
+  async function handleDeckSave(event: FormEvent<HTMLFormElement>, uploadId: string) {
+    event.preventDefault()
+    if (editSaving || editingUploadId !== uploadId) return
+
+    const nextTitle = editTitle.trim()
+    const nextDescription = editDescription.trim()
+
+    setEditError("")
+    if (nextTitle.length < 2 || nextTitle.length > 100) {
+      setEditError("덱 제목은 2~100자로 입력해 주세요.")
+      return
+    }
+    if (nextDescription.length > 2000) {
+      setEditError("덱 설명은 2000자 이하로 입력해 주세요.")
+      return
+    }
+    if (!EDIT_CATEGORIES.some((category) => category === editCategory)) {
+      setEditError("카테고리를 다시 선택해 주세요.")
+      return
+    }
+
+    setEditSaving(true)
+    try {
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
+      const accessToken = sessionData.session?.access_token
+      if (sessionError || !accessToken) {
+        setEditError("로그인 세션을 확인할 수 없어요. 다시 로그인해 주세요.")
+        return
+      }
+
+      const response = await fetch("/api/my-decks/update", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          uploadId,
+          title: nextTitle,
+          description: nextDescription,
+          category: editCategory,
+        }),
+        cache: "no-store",
+      })
+      const result = (await response.json()) as {
+        success?: boolean
+        error?: string
+        title?: string
+        description?: string | null
+        category?: string
+      }
+
+      if (!response.ok || result.success !== true) {
+        setEditError(result.error || "덱 정보를 수정하지 못했습니다.")
+        return
+      }
+
+      // 새로고침하기 전에도 목록에 수정된 내용을 즉시 표시합니다.
+      setMyUploads((current) => current.map((upload) =>
+        upload.id === uploadId
+          ? {
+              ...upload,
+              title: result.title ?? nextTitle,
+              description: result.description ?? nextDescription,
+              category: result.category ?? editCategory,
+            }
+          : upload
+      ))
+      setEditingUploadId(null)
+      setEditNotice({ id: uploadId, text: "덱 정보가 수정되었습니다." })
+    } catch {
+      setEditError("연결 오류가 발생했습니다. 다시 시도해 주세요.")
+    } finally {
+      setEditSaving(false)
     }
   }
 
@@ -367,7 +477,7 @@ export default function AccountPage() {
                         </span>
                       </div>
 
-                      <div className="mt-4 border-t border-gray-100 pt-3">
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-3">
                         {isPublic && upload.published_deck_id ? (
                           <Link
                             href={`/decks/${encodeURIComponent(upload.published_deck_id)}`}
@@ -380,7 +490,107 @@ export default function AccountPage() {
                             현재 공개 상세 페이지를 열 수 없는 상태예요.
                           </p>
                         )}
+                        {upload.status === "published" && upload.published_deck_id && (
+                          <button
+                            type="button"
+                            onClick={() => editingUploadId === upload.id ? cancelDeckEdit() : beginDeckEdit(upload)}
+                            disabled={editSaving}
+                            aria-expanded={editingUploadId === upload.id}
+                            className="rounded-lg border border-blue-200 px-3 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50"
+                          >
+                            {editingUploadId === upload.id ? "수정 닫기" : "정보 수정"}
+                          </button>
+                        )}
                       </div>
+
+                      {editNotice?.id === upload.id && (
+                        <p role="status" className="mt-3 rounded-lg bg-blue-50 p-3 text-sm text-blue-700">
+                          {editNotice.text}
+                        </p>
+                      )}
+
+                      {editingUploadId === upload.id && (
+                        <form
+                          onSubmit={(event) => handleDeckSave(event, upload.id)}
+                          className="mt-4 space-y-4 rounded-xl border border-blue-100 bg-blue-50/40 p-4"
+                        >
+                          <h4 className="text-sm font-bold text-gray-900">덱 정보 수정</h4>
+                          <div>
+                            <label htmlFor={`edit-deck-title-${upload.id}`} className="block text-sm font-semibold text-gray-700">
+                              덱 제목
+                            </label>
+                            <input
+                              id={`edit-deck-title-${upload.id}`}
+                              type="text"
+                              value={editTitle}
+                              onChange={(event) => setEditTitle(event.target.value)}
+                              minLength={2}
+                              maxLength={100}
+                              required
+                              disabled={editSaving}
+                              className="mt-2 w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none focus:border-blue-500 disabled:opacity-60"
+                            />
+                            <p className="mt-1 text-right text-xs text-gray-500">{editTitle.length}/100자</p>
+                          </div>
+                          <div>
+                            <label htmlFor={`edit-deck-category-${upload.id}`} className="block text-sm font-semibold text-gray-700">
+                              카테고리
+                            </label>
+                            <select
+                              id={`edit-deck-category-${upload.id}`}
+                              value={editCategory}
+                              onChange={(event) => setEditCategory(event.target.value)}
+                              required
+                              disabled={editSaving}
+                              className="mt-2 w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none focus:border-blue-500 disabled:opacity-60"
+                            >
+                              <option value="" disabled>카테고리를 선택해 주세요</option>
+                              {EDIT_CATEGORIES.map((category) => (
+                                <option key={category} value={category}>{category}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label htmlFor={`edit-deck-description-${upload.id}`} className="block text-sm font-semibold text-gray-700">
+                              덱 설명 (선택)
+                            </label>
+                            <textarea
+                              id={`edit-deck-description-${upload.id}`}
+                              rows={4}
+                              value={editDescription}
+                              onChange={(event) => setEditDescription(event.target.value)}
+                              maxLength={2000}
+                              disabled={editSaving}
+                              placeholder="덱의 학습 내용과 특징을 소개해 주세요."
+                              className="mt-2 w-full resize-y rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900 outline-none focus:border-blue-500 disabled:opacity-60"
+                            />
+                            <p className="mt-1 text-right text-xs text-gray-500">{editDescription.length}/2000자</p>
+                          </div>
+                          {editError && (
+                            <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{editError}</p>
+                          )}
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="submit"
+                              disabled={editSaving}
+                              className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+                            >
+                              {editSaving ? "저장 중..." : "덱 정보 저장"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={cancelDeckEdit}
+                              disabled={editSaving}
+                              className="rounded-lg border border-gray-300 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-60"
+                            >
+                              취소
+                            </button>
+                          </div>
+                          <p className="text-xs leading-5 text-gray-500">
+                            제목·설명·카테고리만 바뀌며, 파일과 공개 상태는 그대로 유지됩니다.
+                          </p>
+                        </form>
+                      )}
                     </div>
                   )
                 })}
@@ -388,7 +598,7 @@ export default function AccountPage() {
             )}
 
             <p className="mt-5 text-xs leading-5 text-gray-500">
-              덱 제목·설명과 미리보기 수정 기능은 다음 단계에서 추가할 예정이에요.
+              공개 완료된 덱의 제목·설명·카테고리를 수정할 수 있어요. 미리보기 이미지 수정은 별도 단계에서 제공할 예정이에요.
             </p>
           </section>
         )}
