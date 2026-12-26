@@ -23,6 +23,31 @@ type PageProps = {
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
 const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 
+// 저장 경로는 유지하고 다운로드할 때만 현재 덱 제목을 사용합니다.
+function getDownloadUrl(fileUrl: string, title: string): string {
+  try {
+    const url = new URL(fileUrl)
+    if (url.origin !== new URL(supabaseUrl).origin ||
+        !url.pathname.startsWith('/storage/v1/object/public/')) {
+      return fileUrl
+    }
+    const cleaned = title.normalize('NFC')
+      .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_')
+      .trim()
+      .replace(/\.apkg$/i, '')
+      .replace(/[. ]+$/g, '')
+    let name = Array.from(cleaned).slice(0, 80).join('') || 'MyAnki-deck'
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(name)) {
+      name = '_' + name
+    }
+    // 기존 파일 교체용 v 파라미터도 유지합니다.
+    url.searchParams.set('download', `${name}.apkg`)
+    return url.toString()
+  } catch {
+    return fileUrl
+  }
+}
+
 export default async function DeckDetailPage({ params }: PageProps) {
   const { id } = await params
   let deck: Deck | null = null
@@ -138,7 +163,7 @@ export default async function DeckDetailPage({ params }: PageProps) {
 </p>
               {deck.file_url ? (
   <a
-    href={deck.file_url}
+    href={getDownloadUrl(deck.file_url, deck.title)}
     className="mt-5 inline-block rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700"
   >
     덱 다운로드 (.apkg)
