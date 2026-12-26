@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
 import { validateApkg } from "../../../../lib/validateApkg";
+import { generateApkgPreviews } from "../../../../lib/generateApkgPreviews";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const UUID_PATTERN =
@@ -294,6 +295,58 @@ export async function POST(request: Request) {
           throw new Error("덱 공개 처리에 실패했습니다.");
         }
 
+        // 덱 공개 성공 후 자동 미리보기 생성. 미리보기 오류로 정상 덱 공개를 취소하지 않습니다.
+        // 기존의 파일 검사, 자동 공개, 업로드 중복 방지 흐름은 그대로 유지합니다.
+        let previewCount = 0;
+        try {
+          const generatedPreviews = generateApkgPreviews(bytes);
+
+          for (const preview of generatedPreviews) {
+            // 사용자별 / 덱별로 분리하여 경로 충돌 방지
+            const previewPath = `${userId}/${deckId}/${preview.fileName}`;
+
+            const { error: previewFileError } = await admin.storage
+              .from("deck-previews")
+              .upload(previewPath, preview.data, {
+                contentType: preview.contentType,
+                cacheControl: "3600",
+                upsert: false,
+              });
+
+            if (previewFileError) {
+              console.warn("덱 미리보기 파일 저장 실패:", previewFileError);
+              continue;
+            }
+
+            const { error: previewRowError } = await admin
+              .from("deck_preview_images")
+              .insert({
+                deck_id: deckId,
+                storage_path: previewPath,
+                display_order: preview.displayOrder,
+              });
+
+            if (previewRowError) {
+              console.warn("덱 미리보기 정보 저장 실패:", previewRowError);
+              // DB에 기록되지 않은 이미지는 저장소에 남기지 않습니다.
+              const { error: cleanupError } = await admin.storage
+                .from("deck-previews")
+                .remove([previewPath]);
+              if (cleanupError) {
+                console.error("미리보기 파일 정리 실패:", cleanupError);
+              }
+              continue;
+            }
+
+            previewCount += 1;
+          }
+        } catch (previewError) {
+          console.warn(
+            "미리보기 생성 또는 저장을 생략합니다:",
+            previewError instanceof Error ? previewError.message : previewError
+          );
+        }
+
         processingUpload = null;
 
         return reply({
@@ -302,6 +355,7 @@ export async function POST(request: Request) {
           deckId,
           format: validation.format,
           fileCount: validation.fileCount,
+          previewCount,
           message: "덱 업로드 및 자동 공개가 완료되었습니다.",
         });
       } catch (publishError) {
