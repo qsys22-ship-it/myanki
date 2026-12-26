@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { createClient } from "@supabase/supabase-js"
 
 const supabase = createClient(
@@ -73,6 +73,10 @@ export default function AccountPage() {
   const [editTitle, setEditTitle] = useState("")
   const [editDescription, setEditDescription] = useState("")
   const [editCategory, setEditCategory] = useState("")
+  const [editFile, setEditFile] = useState<File | null>(null)
+  const [editAgreed, setEditAgreed] = useState(false)
+  const [fileInputKey, setFileInputKey] = useState(0)
+  const editLock = useRef(false)
   const [editSaving, setEditSaving] = useState(false)
   const [editError, setEditError] = useState("")
   const [editNotice, setEditNotice] = useState<{ id: string; text: string } | null>(null)
@@ -232,6 +236,9 @@ export default function AccountPage() {
 
   function beginDeckEdit(upload: MyUpload) {
     if (editSaving || upload.status !== "published" || !upload.published_deck_id) return
+    setEditFile(null)
+    setEditAgreed(false)
+    setFileInputKey((key) => key + 1)
     setEditingUploadId(upload.id)
     setEditTitle(upload.title ?? "")
     setEditDescription(upload.description ?? "")
@@ -249,7 +256,7 @@ export default function AccountPage() {
 
   async function handleDeckSave(event: FormEvent<HTMLFormElement>, uploadId: string) {
     event.preventDefault()
-    if (editSaving || editingUploadId !== uploadId) return
+    if (editLock.current || editSaving || editingUploadId !== uploadId) return
 
     const nextTitle = editTitle.trim()
     const nextDescription = editDescription.trim()
@@ -268,13 +275,55 @@ export default function AccountPage() {
       return
     }
 
+    const selectedFile = editFile
+    const currentUpload = myUploads.find((upload) => upload.id === uploadId)
+    if (selectedFile && (!selectedFile.name.toLowerCase().endsWith(".apkg") || selectedFile.size < 22 || selectedFile.size > 50 * 1024 * 1024)) {
+      setEditError("APKG 파일 형식과 용량(최대 50MB)을 확인해 주세요.")
+      return
+    }
+    if (selectedFile && (!editAgreed || currentUpload?.visibility !== "public")) {
+      setEditError("공개 상태와 저작권 동의를 확인해 주세요.")
+      return
+    }
+    editLock.current = true
     setEditSaving(true)
+    let fileSaved = false
+    let fileWarning = ""
+    let fileRequestStarted = false
     try {
       const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
       const accessToken = sessionData.session?.access_token
       if (sessionError || !accessToken) {
         setEditError("로그인 세션을 확인할 수 없어요. 다시 로그인해 주세요.")
         return
+      }
+
+      if (selectedFile) {
+        fileRequestStarted = true
+        const fileResponse = await fetch("/api/my-decks/replace-file", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/octet-stream",
+            "x-upload-id": uploadId,
+          },
+          body: selectedFile,
+          cache: "no-store",
+        })
+        const fileResult = (await fileResponse.json()) as {
+          success?: boolean; error?: string; previewWarning?: boolean; cacheWarning?: boolean
+        }
+        if (!fileResponse.ok || fileResult.success !== true) {
+          setEditError((fileResult.error || "파일 교체에 실패했습니다.") + " 덱 정보는 저장하지 않았습니다.")
+          return
+        }
+        fileSaved = true
+        setEditFile(null)
+        setEditAgreed(false)
+        setFileInputKey((key) => key + 1)
+        if (fileResult.previewWarning) fileWarning += " 일부 자동 미리보기를 갱신하지 못했습니다."
+        if (fileResult.cacheWarning) fileWarning += " 다운로드 캐시 갱신 상태를 확인해 주세요."
+        setEditNotice({ id: uploadId, text: "APKG 파일이 교체되었습니다." + fileWarning })
       }
 
       const response = await fetch("/api/my-decks/update", {
@@ -300,7 +349,7 @@ export default function AccountPage() {
       }
 
       if (!response.ok || result.success !== true) {
-        setEditError(result.error || "덱 정보를 수정하지 못했습니다.")
+        setEditError((fileSaved ? "파일은 교체됐지만 덱 정보 저장에 실패했습니다. " : "") + (result.error || "덱 정보를 수정하지 못했습니다."))
         return
       }
 
@@ -316,10 +365,11 @@ export default function AccountPage() {
           : upload
       ))
       setEditingUploadId(null)
-      setEditNotice({ id: uploadId, text: "덱 정보가 수정되었습니다." })
+      setEditNotice({ id: uploadId, text: (fileSaved ? "덱 정보와 APKG 파일이 수정되었습니다." : "덱 정보가 수정되었습니다.") + fileWarning })
     } catch {
-      setEditError("연결 오류가 발생했습니다. 다시 시도해 주세요.")
+      setEditError(fileSaved ? "파일은 교체됐지만 덱 정보 저장 결과를 확인하지 못했습니다. 다시 확인해 주세요." : fileRequestStarted ? "파일 교체 결과를 확인하지 못했습니다. 공개 덱의 다운로드 파일을 확인한 후 다시 시도해 주세요." : "연결 오류가 발생했습니다. 다시 시도해 주세요.")
     } finally {
+      editLock.current = false
       setEditSaving(false)
     }
   }
@@ -498,7 +548,7 @@ export default function AccountPage() {
                             aria-expanded={editingUploadId === upload.id}
                             className="rounded-lg border border-blue-200 px-3 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-50"
                           >
-                            {editingUploadId === upload.id ? "수정 닫기" : "정보 수정"}
+                            {editingUploadId === upload.id ? "수정 닫기" : "덱 수정"}
                           </button>
                         )}
                       </div>
@@ -514,7 +564,7 @@ export default function AccountPage() {
                           onSubmit={(event) => handleDeckSave(event, upload.id)}
                           className="mt-4 space-y-4 rounded-xl border border-blue-100 bg-blue-50/40 p-4"
                         >
-                          <h4 className="text-sm font-bold text-gray-900">덱 정보 수정</h4>
+                          <h4 className="text-sm font-bold text-gray-900">덱 수정</h4>
                           <div>
                             <label htmlFor={`edit-deck-title-${upload.id}`} className="block text-sm font-semibold text-gray-700">
                               덱 제목
@@ -566,6 +616,28 @@ export default function AccountPage() {
                             />
                             <p className="mt-1 text-right text-xs text-gray-500">{editDescription.length}/2000자</p>
                           </div>
+                          {isPublic && (
+                            <div className="space-y-2 rounded-lg border border-gray-200 bg-white p-3">
+                              <label htmlFor={`edit-file-${upload.id}`} className="block text-sm font-semibold text-gray-700">APKG 파일 교체 (선택)</label>
+                              <input key={fileInputKey} id={`edit-file-${upload.id}`} type="file" accept=".apkg" disabled={editSaving}
+                                onChange={(event) => {
+                                  setEditFile(event.target.files?.[0] ?? null)
+                                  setEditAgreed(false)
+                                  setEditError("")
+                                }}
+                                className="block w-full text-sm text-gray-700 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:font-semibold file:text-blue-700" />
+                              <p className="text-xs text-gray-500">최대 50MB. 선택하지 않으면 기존 파일을 유지합니다.</p>
+                              {editFile && (
+                                <>
+                                  <button type="button" disabled={editSaving} onClick={() => { setEditFile(null); setEditAgreed(false); setFileInputKey((key) => key + 1) }} className="text-sm font-medium text-blue-700">파일 선택 취소</button>
+                                  <label className="flex items-start gap-2 text-sm text-gray-700">
+                                    <input type="checkbox" checked={editAgreed} disabled={editSaving} onChange={(event) => setEditAgreed(event.target.checked)} className="mt-1" />
+                                    새 파일을 공유할 권한이 있으며 타인의 저작권을 존중합니다.
+                                  </label>
+                                </>
+                              )}
+                            </div>
+                          )}
                           {editError && (
                             <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{editError}</p>
                           )}
@@ -575,7 +647,7 @@ export default function AccountPage() {
                               disabled={editSaving}
                               className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
                             >
-                              {editSaving ? "저장 중..." : "덱 정보 저장"}
+                              {editSaving ? "저장 중..." : "변경사항 저장"}
                             </button>
                             <button
                               type="button"
@@ -587,7 +659,7 @@ export default function AccountPage() {
                             </button>
                           </div>
                           <p className="text-xs leading-5 text-gray-500">
-                            제목·설명·카테고리만 바뀌며, 파일과 공개 상태는 그대로 유지됩니다.
+                            새 파일을 선택하면 파일 검사 후 교체하고 덱 정보를 저장합니다. 공개 상태는 변경하지 않습니다.
                           </p>
                         </form>
                       )}
@@ -598,7 +670,7 @@ export default function AccountPage() {
             )}
 
             <p className="mt-5 text-xs leading-5 text-gray-500">
-              공개 완료된 덱의 제목·설명·카테고리를 수정할 수 있어요. 미리보기 이미지 수정은 별도 단계에서 제공할 예정이에요.
+              공개 완료된 덱의 정보를 수정하고 공개 중인 덱의 APKG 파일을 교체할 수 있어요. 수동 미리보기 수정은 다음 단계에서 제공할 예정이에요.
             </p>
           </section>
         )}
