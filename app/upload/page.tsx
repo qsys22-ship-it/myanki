@@ -29,6 +29,51 @@ const categories = [
   "기타",
 ];
 
+type PreviewEntry = { slot: number; file: File };
+type PreviewUploadSummary = { savedSlots: number[]; failedSlots: number[] };
+
+const MAX_PREVIEW_BYTES = 1_900_000;
+const PREVIEW_TYPES = ["image/png", "image/jpeg", "image/webp"];
+
+// 기존 수동 미리보기 API를 그대로 재사용합니다. 한 장 실패해도 다른 이미지는 처리합니다.
+async function uploadPreviewEntries(
+  deckId: string,
+  accessToken: string,
+  entries: PreviewEntry[],
+): Promise<PreviewUploadSummary> {
+  const summary: PreviewUploadSummary = { savedSlots: [], failedSlots: [] };
+  for (const { slot, file } of entries) {
+    try {
+      const response = await fetch("/api/deck-previews", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": file.type,
+          "x-deck-id": deckId,
+          "x-preview-slot": String(slot),
+        },
+        body: file,
+      });
+      const result: unknown = await response.json().catch(() => null);
+      const isSuccess =
+        response.ok &&
+        result !== null &&
+        typeof result === "object" &&
+        !Array.isArray(result) &&
+        (result as Record<string, unknown>).success === true;
+      if (isSuccess) {
+        summary.savedSlots.push(slot);
+      } else {
+        summary.failedSlots.push(slot);
+      }
+    } catch (error) {
+      console.warn(`미리보기 ${slot}번 업로드 실패:`, error);
+      summary.failedSlots.push(slot);
+    }
+  }
+  return summary;
+}
+
 export default function UploadPage() {
   const [checking, setChecking] = useState(true);
   const [loggedIn, setLoggedIn] = useState(false);
@@ -40,13 +85,17 @@ export default function UploadPage() {
   const [agreed, setAgreed] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
-  // 덱이 공개된 다음 업로더가 1~5번 미리보기를 직접 추가/교체할 수 있습니다.
-  const [previewSlot, setPreviewSlot] = useState(1);
-  const [previewFile, setPreviewFile] = useState<File | null>(null);
-  const [savingPreview, setSavingPreview] = useState(false);
-  const [previewError, setPreviewError] = useState("");
-  const [previewMessage, setPreviewMessage] = useState("");
-  const previewSavingRef = useRef(false);
+  // 덱 업로드 전에 이미지 1~5장을 선택하고, 빈 슬롯은 자동 미리보기로 둡니다.
+  const [previewFiles, setPreviewFiles] = useState<(File | null)[]>(
+    () => Array(5).fill(null),
+  );
+  const [previewUrls, setPreviewUrls] = useState<(string | null)[]>(
+    () => Array(5).fill(null),
+  );
+  const [previewInputError, setPreviewInputError] = useState("");
+  const [previewOutcome, setPreviewOutcome] = useState<PreviewUploadSummary | null>(null);
+  const [retryingPreviews, setRetryingPreviews] = useState(false);
+  const previewRetryRef = useRef(false);
   const submittingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 같은 업로드 작업을 재시도할 때도 동일한 요청 ID를 유지합니다.
@@ -85,6 +134,30 @@ export default function UploadPage() {
     file.name.toLowerCase().endsWith(".apkg") &&
     file.size <= 50 * 1024 * 1024;
 
+  // 미리보기 선택 항목의 이미지 URL은 파일이 바뀌면 해제합니다.
+  useEffect(() => {
+    const urls = previewFiles.map((item) => item ? URL.createObjectURL(item) : null);
+    setPreviewUrls(urls);
+    return () => { urls.forEach((url) => { if (url) URL.revokeObjectURL(url); }); };
+  }, [previewFiles]);
+
+  const selectedPreviewEntries: PreviewEntry[] = previewFiles.flatMap((item, index) =>
+    item ? [{ slot: index + 1, file: item }] : [],
+  );
+
+  function choosePreview(slot: number, image: File | null) {
+    setPreviewInputError("");
+    if (image && !PREVIEW_TYPES.includes(image.type)) {
+      setPreviewInputError("PNG, JPG, WebP 이미지만 선택할 수 있어요.");
+      return;
+    }
+    if (image && (image.size < 32 || image.size > MAX_PREVIEW_BYTES)) {
+      setPreviewInputError("미리보기 이미지는 각각 1.9MB 이하만 선택할 수 있어요.");
+      return;
+    }
+    setPreviewFiles((previous) => previous.map((entry, index) => index === slot - 1 ? image : entry));
+  }
+
   async function handleUpload() {
     if (submittingRef.current || uploadResult) return;
 
@@ -92,6 +165,13 @@ export default function UploadPage() {
 
     if (!validFile || !file || title.trim().length < 2 || !category || !agreed) {
       setUploadError("제목, 카테고리, 파일, 저작권 동의를 확인해 주세요.");
+      return;
+    }
+
+    if (selectedPreviewEntries.some(({ file: image }) =>
+      !PREVIEW_TYPES.includes(image.type) || image.size < 32 || image.size > MAX_PREVIEW_BYTES
+    )) {
+      setUploadError("미리보기 이미지 파일의 형식과 용량을 다시 확인해 주세요.");
       return;
     }
 
@@ -224,6 +304,30 @@ export default function UploadPage() {
           ? possibleDeckId
           : null;
 
+      // 현재 서버는 덱을 먼저 공개합니다. 이어서 선택된 이미지를 자동으로 반영합니다.
+      // 이미지 실패는 덱 업로드 실패로 표시하지 않고, 별도의 재시도 경로를 제공합니다.
+      if (published && deckId && selectedPreviewEntries.length > 0) {
+        try {
+          const summary = await uploadPreviewEntries(
+            deckId,
+            session.access_token,
+            selectedPreviewEntries,
+          );
+          setPreviewOutcome(summary);
+        } catch (previewError) {
+          console.warn("미리보기 적용 중 예기치 않은 오류:", previewError);
+          setPreviewOutcome({
+            savedSlots: [],
+            failedSlots: selectedPreviewEntries.map(({ slot }) => slot),
+          });
+        }
+      } else if (selectedPreviewEntries.length > 0) {
+        setPreviewOutcome({
+          savedSlots: [],
+          failedSlots: selectedPreviewEntries.map(({ slot }) => slot),
+        });
+      }
+
       setUploadResult({ title: title.trim(), published, deckId });
     } catch (error) {
       setUploadError(
@@ -237,64 +341,42 @@ export default function UploadPage() {
     }
   }
 
-  async function handlePreviewUpload() {
-    if (previewSavingRef.current || !uploadResult?.published || !uploadResult.deckId) return;
+  // 덱 업로드는 성공했지만 일부 이미지 저장이 실패한 경우에만 재시도합니다.
+  async function retryFailedPreviewImages() {
+    if (
+      previewRetryRef.current ||
+      !uploadResult?.published ||
+      !uploadResult.deckId ||
+      !previewOutcome?.failedSlots.length
+    ) return;
 
-    setPreviewError("");
-    setPreviewMessage("");
-
-    if (!previewFile) {
-      setPreviewError("미리보기 이미지 파일을 선택해 주세요.");
-      return;
-    }
-    if (!["image/png", "image/jpeg", "image/webp"].includes(previewFile.type)) {
-      setPreviewError("PNG, JPG, WebP 이미지만 등록할 수 있어요.");
-      return;
-    }
-    if (previewFile.size < 32 || previewFile.size > 1_900_000) {
-      setPreviewError("미리보기 이미지는 1.9MB 이하로 선택해 주세요.");
-      return;
-    }
-
-    previewSavingRef.current = true;
-    setSavingPreview(true);
+    previewRetryRef.current = true;
+    setRetryingPreviews(true);
+    setPreviewInputError("");
     try {
       const { data: { session }, error } = await supabase.auth.getSession();
       if (error || !session?.access_token) {
-        throw new Error("로그인 정보가 만료되었습니다. 다시 로그인해 주세요.");
+        setPreviewInputError("로그인이 만료됐어요. 다시 로그인해 주세요.");
+        return;
       }
-
-      // 138-1단계의 관리자 권한이 아닌 '덱 업로더 본인' 검증 API 사용.
-      const response = await fetch("/api/deck-previews", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-          "Content-Type": previewFile.type,
-          "x-deck-id": uploadResult.deckId,
-          "x-preview-slot": String(previewSlot),
-        },
-        body: previewFile,
+      const failedEntries = previewOutcome.failedSlots.flatMap((slot) => {
+        const image = previewFiles[slot - 1];
+        return image ? [{ slot, file: image }] : [];
       });
-
-      const result: unknown = await response.json().catch(() => null);
-      const payload = result && typeof result === "object" && !Array.isArray(result)
-        ? result as Record<string, unknown>
-        : {};
-      if (!response.ok || payload.success !== true) {
-        throw new Error(
-          typeof payload.error === "string"
-            ? payload.error
-            : `미리보기 저장에 실패했습니다. (${response.status})`
-        );
+      if (failedEntries.length === 0) {
+        setPreviewInputError("재시도할 미리보기 이미지가 남아 있지 않아요.");
+        return;
       }
-
-      setPreviewMessage(`${previewSlot}번 미리보기 이미지가 저장됐어요. 상세 페이지를 새로고침하면 확인할 수 있어요.`);
-      setPreviewFile(null);
+      const result = await uploadPreviewEntries(uploadResult.deckId, session.access_token, failedEntries);
+      setPreviewOutcome({
+        savedSlots: [...new Set([...previewOutcome.savedSlots, ...result.savedSlots])].sort(),
+        failedSlots: result.failedSlots,
+      });
     } catch (error) {
-      setPreviewError(error instanceof Error ? error.message : "미리보기 저장 중 오류가 발생했습니다.");
+      setPreviewInputError(error instanceof Error ? error.message : "미리보기 재시도에 실패했어요.");
     } finally {
-      previewSavingRef.current = false;
-      setSavingPreview(false);
+      previewRetryRef.current = false;
+      setRetryingPreviews(false);
     }
   }
 
@@ -349,76 +431,36 @@ export default function UploadPage() {
               {uploadResult.title}
             </p>
           </div>
-          {uploadResult.published && uploadResult.deckId && (
-            <section className="mt-6 rounded-xl border border-blue-100 bg-blue-50/50 p-5 text-left">
-              <h2 className="text-base font-bold text-gray-900">미리보기 이미지 직접 등록 (선택)</h2>
-              <p className="mt-2 text-sm leading-6 text-gray-600">
-                자동 생성된 카드 미리보기는 그대로 유지돼요. 원한다면 1~5번 중 하나를 선택해
-                직접 만든 이미지를 추가하거나 기존 이미지를 교체할 수 있어요.
+          {selectedPreviewEntries.length === 0 ? (
+            <p className="mt-5 text-sm text-gray-600">미리보기는 안키 카드에서 자동 생성됐어요.</p>
+          ) : (
+            <section className="mt-5 rounded-xl border border-blue-100 bg-blue-50/50 p-4 text-left">
+              <h2 className="text-sm font-bold text-gray-900">직접 선택한 미리보기 이미지</h2>
+              <p className="mt-2 text-sm leading-6 text-gray-700">
+                {previewOutcome?.savedSlots.length ?? 0}장 저장 완료
+                {previewOutcome?.failedSlots.length ? ` · ${previewOutcome.failedSlots.length}장 저장 실패` : ""}
               </p>
-
-              <div className="mt-4 grid gap-4 sm:grid-cols-[120px_minmax(0,1fr)]">
-                <div>
-                  <label htmlFor="preview-slot" className="mb-2 block text-sm font-semibold text-gray-700">
-                    이미지 순서
-                  </label>
-                  <select
-                    id="preview-slot"
-                    value={previewSlot}
-                    onChange={(event) => {
-                      setPreviewSlot(Number(event.target.value));
-                      setPreviewError("");
-                      setPreviewMessage("");
-                    }}
-                    disabled={savingPreview}
-                    className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-sm text-gray-900"
-                  >
-                    {[1, 2, 3, 4, 5].map((slot) => (
-                      <option key={slot} value={slot}>{slot}번</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="preview-file" className="mb-2 block text-sm font-semibold text-gray-700">
-                    이미지 선택
-                  </label>
-                  <input
-                    id="preview-file"
-                    type="file"
-                    accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
-                    disabled={savingPreview}
-                    onChange={(event) => {
-                      setPreviewFile(event.target.files?.[0] ?? null);
-                      setPreviewError("");
-                      setPreviewMessage("");
-                      event.currentTarget.value = "";
-                    }}
-                    className="block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700 file:mr-3 file:rounded-md file:border-0 file:bg-blue-100 file:px-3 file:py-1 file:font-semibold file:text-blue-700 disabled:opacity-50"
-                  />
-                  <p className="mt-1 text-xs text-gray-500">PNG · JPG · WebP / 최대 1.9MB</p>
-                  {previewFile && (
-                    <p className="mt-1 break-all text-xs text-blue-700">선택한 이미지: {previewFile.name}</p>
+              {previewOutcome?.failedSlots.length ? (
+                <>
+                  <p role="alert" className="mt-2 text-xs leading-5 text-amber-800">
+                    덱 업로드는 완료됐지만 {previewOutcome.failedSlots.join(", ")}번 미리보기 이미지가 반영되지 않았어요.
+                    {uploadResult.deckId ? " 아래 버튼으로 이미지만 다시 저장할 수 있어요." : " 덱 링크를 확인하지 못했어요."}
+                  </p>
+                  {uploadResult.deckId && (
+                    <button
+                      type="button"
+                      onClick={retryFailedPreviewImages}
+                      disabled={retryingPreviews}
+                      className="mt-3 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {retryingPreviews ? "이미지 다시 저장 중..." : "실패한 이미지만 다시 저장"}
+                    </button>
                   )}
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={handlePreviewUpload}
-                disabled={!previewFile || savingPreview}
-                className="mt-4 w-full rounded-lg bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
-              >
-                {savingPreview ? "이미지 저장 중..." : `${previewSlot}번 미리보기 저장`}
-              </button>
-              {previewError && (
-                <p role="alert" className="mt-3 text-sm font-medium text-red-700">{previewError}</p>
+                </>
+              ) : (
+                <p role="status" className="mt-2 text-xs text-blue-700">선택한 이미지가 모두 적용됐어요. 상세 페이지에서 확인할 수 있어요.</p>
               )}
-              {previewMessage && (
-                <p role="status" className="mt-3 text-sm font-medium text-blue-700">{previewMessage}</p>
-              )}
-              <p className="mt-3 text-xs leading-5 text-gray-500">
-                이미 등록된 순서에 저장하면 이전 미리보기가 교체돼요. 덱 파일 자체는 바뀌지 않아요.
-              </p>
+              {previewInputError && <p role="alert" className="mt-2 text-xs text-red-700">{previewInputError}</p>}
             </section>
           )}
           <div className="mt-7 flex flex-col gap-3">
@@ -582,6 +624,66 @@ export default function UploadPage() {
             </div>
           </div>
 
+          <section className="rounded-2xl border border-blue-100 bg-blue-50/50 p-5" aria-labelledby="preview-upload-heading">
+            <h2 id="preview-upload-heading" className="font-bold text-gray-900">미리보기 이미지 직접 등록 <span className="text-sm font-normal text-gray-500">(선택)</span></h2>
+            <p className="mt-2 text-sm leading-6 text-gray-600">
+              덱을 공개하기 전에 이미지를 선택해 두세요. 선택한 순서에는 직접 고른 이미지를 넣고,
+              비워둔 순서에는 안키 카드 미리보기를 자동 생성해요.
+            </p>
+            <p className="mt-2 text-xs text-gray-500">1~5번 중 원하는 곳만 선택 · PNG/JPG/WebP · 이미지당 최대 1.9MB</p>
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
+              {[1, 2, 3, 4, 5].map((slot) => {
+                const image = previewFiles[slot - 1];
+                const imageUrl = previewUrls[slot - 1];
+                return (
+                  <div key={slot} className="min-w-0">
+                    <label
+                      htmlFor={`preview-choice-${slot}`}
+                      className={`flex cursor-pointer flex-col items-center gap-2 rounded-xl border bg-white p-2 text-center transition hover:border-blue-400 ${image ? "border-blue-300" : "border-gray-200"} ${uploading ? "cursor-not-allowed opacity-60" : ""}`}
+                    >
+                      <span className="flex aspect-[3/4] w-full items-center justify-center overflow-hidden rounded-lg bg-gray-50">
+                        {imageUrl ? (
+                          // 사용자가 방금 선택한 로컬 이미지이며 외부 URL을 사용하지 않습니다.
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={imageUrl} alt={`${slot}번 미리보기 선택 이미지`} className="h-full w-full object-contain" />
+                        ) : (
+                          <span className="flex flex-col items-center gap-1 text-gray-400"><span className="text-2xl">＋</span><span className="text-xs">이미지 선택</span></span>
+                        )}
+                      </span>
+                      <span className="text-xs font-semibold text-blue-700">{slot}번 슬롯</span>
+                      <input
+                        id={`preview-choice-${slot}`}
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+                        className="sr-only"
+                        disabled={uploading}
+                        onChange={(event) => {
+                          choosePreview(slot, event.target.files?.[0] ?? null);
+                          event.currentTarget.value = "";
+                        }}
+                      />
+                    </label>
+                    {image ? (
+                      <>
+                        <p title={image.name} className="mt-1 truncate text-center text-xs text-gray-600">{image.name}</p>
+                        <button
+                          type="button"
+                          onClick={() => choosePreview(slot, null)}
+                          disabled={uploading}
+                          className="mt-1 w-full text-xs font-medium text-gray-600 underline hover:text-red-600 disabled:opacity-50"
+                        >
+                          제거
+                        </button>
+                      </>
+                    ) : <p className="mt-1 text-center text-xs text-gray-400">자동 생성</p>}
+                  </div>
+                );
+              })}
+            </div>
+            {previewInputError && <p role="alert" className="mt-3 text-sm text-red-700">{previewInputError}</p>}
+            <p className="mt-3 text-xs text-gray-500">현재는 파일 검사 후 덱이 공개되고, 선택한 이미지를 이어서 저장해요.</p>
+          </section>
+
           <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
             <label className="flex items-start gap-3 text-sm text-gray-700">
               <input
@@ -604,7 +706,7 @@ export default function UploadPage() {
               disabled={uploading || !validFile || title.trim().length < 2 || !category || !agreed}
               className="w-full rounded-xl bg-blue-600 px-5 py-3.5 font-bold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-600"
             >
-              {uploading ? "업로드 중..." : "덱 업로드"}
+              {uploading ? "덱과 미리보기 처리 중..." : "덱 업로드"}
             </button>
             {uploadError && (
               <div
