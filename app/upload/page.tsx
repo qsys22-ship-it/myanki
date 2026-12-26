@@ -624,8 +624,21 @@ export default function UploadPage() {
             </div>
           </div>
 
-          <section className="rounded-2xl border border-blue-100 bg-blue-50/50 p-5" aria-labelledby="preview-upload-heading">
-            <h2 id="preview-upload-heading" className="font-bold text-gray-900">미리보기 이미지 직접 등록 <span className="text-sm font-normal text-gray-500">(선택)</span></h2>
+          <details className="group rounded-xl border border-gray-200 bg-white p-4">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 [&::-webkit-details-marker]:hidden">
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold text-gray-800">
+                  🖼️ 미리보기 이미지 직접 등록 <span className="font-normal text-gray-500">(선택)</span>
+                </span>
+                <span className="mt-1 block text-xs text-gray-500">
+                  {selectedPreviewEntries.length > 0
+                    ? `직접 선택한 이미지 ${selectedPreviewEntries.length}장 · 눌러서 수정할 수 있어요.`
+                    : "이미지를 넣지 않으면 안키 카드에서 자동으로 만들어 줘요."}
+                </span>
+              </span>
+              <span aria-hidden="true" className="shrink-0 text-lg text-gray-500 transition-transform group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="mt-4 border-t border-gray-100 pt-4">
             <p className="mt-2 text-sm leading-6 text-gray-600">
               덱을 공개하기 전에 이미지를 선택해 두세요. 선택한 순서에는 직접 고른 이미지를 넣고,
               비워둔 순서에는 안키 카드 미리보기를 자동 생성해요.
@@ -682,7 +695,8 @@ export default function UploadPage() {
             </div>
             {previewInputError && <p role="alert" className="mt-3 text-sm text-red-700">{previewInputError}</p>}
             <p className="mt-3 text-xs text-gray-500">현재는 파일 검사 후 덱이 공개되고, 선택한 이미지를 이어서 저장해요.</p>
-          </section>
+            </div>
+          </details>
 
           <div className="rounded-xl border border-gray-200 bg-gray-50 p-4">
             <label className="flex items-start gap-3 text-sm text-gray-700">
