@@ -9,7 +9,6 @@ import { generateApkgPreviews } from "../../../../lib/generateApkgPreviews";
 // 업로더가 직접 등록한 PNG/JPG/WebP 미리보기는 보존하며,
 // 자동 생성 SVG 미리보기만 새 카드 내용으로 갱신합니다.
 
-export const runtime = "nodejs";
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MIN_FILE_BYTES = 22;
