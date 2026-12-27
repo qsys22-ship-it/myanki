@@ -271,8 +271,8 @@ export default function AccountPage() {
     const name = nickname.trim()
     const introduction = bio.trim()
 
-    if (name.length < 2 || name.length > 30) {
-      setError("닉네임은 2~30자로 입력해 주세요.")
+    if (Array.from(name).length < 2 || Array.from(name).length > 12) {
+      setError("닉네임은 2~12자로 입력해 주세요.")
       return
     }
 
@@ -295,7 +295,17 @@ export default function AccountPage() {
         .single()
 
       if (updateError) {
-        setError("프로필 저장에 실패했습니다.")
+        // PostgreSQL 23505: 닉네임 UNIQUE 인덱스 위반 (대소문자 구분 없음).
+        if (updateError.code === "23505") {
+          setError("이미 사용 중인 닉네임이에요. 다른 닉네임을 선택해 주세요.")
+        } else if (
+          updateError.code === "23514" &&
+          updateError.message.includes("profiles_nickname_length_check")
+        ) {
+          setError("닉네임은 2~12자로 입력해 주세요.")
+        } else {
+          setError("프로필 저장에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+        }
         return
       }
 
@@ -581,11 +591,18 @@ export default function AccountPage() {
                   type="text"
                   required
                   minLength={2}
-                  maxLength={30}
+                  maxLength={12}
                   value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
+                  onChange={(e) => {
+                    setNickname(e.target.value)
+                    setError("")
+                    setMessage("")
+                  }}
                   className="mt-2 w-full rounded-lg border border-gray-300 px-4 py-3 text-sm text-gray-900 outline-none focus:border-blue-500"
                 />
+                <p className="mt-1 text-xs text-gray-500">
+                  2~12자 · 다른 회원과 중복할 수 없어요. 영문 대소문자는 구분하지 않아요.
+                </p>
               </div>
 
               <div>
