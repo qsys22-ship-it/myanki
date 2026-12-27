@@ -374,12 +374,15 @@ export default function AccountPage() {
       setEditError("미리보기 정보를 불러온 다음 저장해 주세요.")
       return
     }
-    const previewUpdates: PreviewUpdate[] = PREVIEW_SLOTS.flatMap((slot) => {
+    const previewUpdates: PreviewUpdate[] = []
+    for (const slot of PREVIEW_SLOTS) {
       const file = previewFiles[slot - 1]
-      if (file) return [{ slot, action: "upload" as const, file }]
-      if (previewDeletes.includes(slot)) return [{ slot, action: "delete" as const }]
-      return []
-    })
+      if (file) {
+        previewUpdates.push({ slot, action: "upload", file })
+      } else if (previewDeletes.includes(slot)) {
+        previewUpdates.push({ slot, action: "delete" })
+      }
+    }
     if (previewUpdates.length > 0 && (currentUpload?.visibility !== "public" || !currentUpload.published_deck_id)) {
       setEditError("공개 중인 본인 덱만 미리보기를 수정할 수 있습니다.")
       return
