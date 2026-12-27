@@ -22,6 +22,11 @@ type UploadRecord = {
 
 type DeckVisibility = "public" | "not_public" | "unknown" | "not_published"
 type MyUpload = UploadRecord & { visibility: DeckVisibility }
+type PreviewImage = { slot: number; signedUrl: string; source: string }
+type PreviewUpdate = { slot: number; action: "upload" | "delete"; file?: File }
+const PREVIEW_SLOTS = [1, 2, 3, 4, 5] as const
+const MAX_PREVIEW_BYTES = 1_900_000
+const PREVIEW_TYPES = ["image/png", "image/jpeg", "image/webp"]
 
 // 수정 API에서 허용하는 카테고리와 동일하게 유지합니다.
 const EDIT_CATEGORIES = [
@@ -80,6 +85,74 @@ export default function AccountPage() {
   const [editSaving, setEditSaving] = useState(false)
   const [editError, setEditError] = useState("")
   const [editNotice, setEditNotice] = useState<{ id: string; text: string } | null>(null)
+  const [savedPreviews, setSavedPreviews] = useState<PreviewImage[]>([])
+  const [previewFiles, setPreviewFiles] = useState<(File | null)[]>(() => Array(5).fill(null))
+  const [previewDeletes, setPreviewDeletes] = useState<number[]>([])
+  const [previewLocalUrls, setPreviewLocalUrls] = useState<(string | null)[]>(() => Array(5).fill(null))
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState("")
+  const previewRequestRef = useRef(0)
+
+  useEffect(() => {
+    const urls = previewFiles.map((file) => file ? URL.createObjectURL(file) : null)
+    setPreviewLocalUrls(urls)
+    return () => urls.forEach((url) => { if (url) URL.revokeObjectURL(url) })
+  }, [previewFiles])
+
+  async function loadPreviews(deckId: string, requestNumber: number) {
+    setPreviewLoading(true)
+    setPreviewError("")
+    try {
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session?.access_token) throw new Error("로그인 정보가 만료되었습니다.")
+      const response = await fetch("/api/deck-previews", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          "x-deck-id": deckId,
+        },
+        cache: "no-store",
+      })
+      const result = (await response.json()) as {
+        success?: boolean; error?: string
+        images?: { slot?: number; signedUrl?: string; source?: string }[]
+      }
+      if (!response.ok || result.success !== true || !Array.isArray(result.images)) {
+        throw new Error(result.error || "현재 미리보기 목록을 가져오지 못했습니다.")
+      }
+      if (previewRequestRef.current !== requestNumber) return
+      setSavedPreviews(result.images.flatMap((image) =>
+        Number.isInteger(image.slot) && image.slot! >= 1 && image.slot! <= 5 && typeof image.signedUrl === "string"
+          ? [{ slot: image.slot!, signedUrl: image.signedUrl, source: image.source ?? "unknown" }]
+          : []
+      ))
+    } catch (error) {
+      if (previewRequestRef.current === requestNumber) {
+        setPreviewError(error instanceof Error ? error.message : "미리보기 조회에 실패했습니다.")
+      }
+    } finally {
+      if (previewRequestRef.current === requestNumber) setPreviewLoading(false)
+    }
+  }
+
+  function choosePreview(slot: number, file: File | null) {
+    setPreviewError("")
+    if (file && (!PREVIEW_TYPES.includes(file.type) || file.size < 32 || file.size > MAX_PREVIEW_BYTES)) {
+      setPreviewError("PNG, JPG, WebP 이미지만 선택할 수 있어요. 이미지당 최대 1.9MB입니다.")
+      return
+    }
+    setPreviewFiles((previous) => previous.map((item, index) => index === slot - 1 ? file : item))
+    if (file) setPreviewDeletes((previous) => previous.filter((value) => value !== slot))
+  }
+
+  function togglePreviewDelete(slot: number) {
+    if (editSaving || previewLoading) return
+    setPreviewFiles((previous) => previous.map((item, index) => index === slot - 1 ? null : item))
+    setPreviewDeletes((previous) => previous.includes(slot)
+      ? previous.filter((value) => value !== slot)
+      : [...previous, slot])
+    setPreviewError("")
+  }
 
   useEffect(() => {
     let active = true
@@ -236,6 +309,13 @@ export default function AccountPage() {
 
   function beginDeckEdit(upload: MyUpload) {
     if (editSaving || upload.status !== "published" || !upload.published_deck_id) return
+    previewRequestRef.current += 1
+    const requestNumber = previewRequestRef.current
+    setSavedPreviews([])
+    setPreviewFiles(Array(5).fill(null))
+    setPreviewDeletes([])
+    setPreviewError("")
+    if (upload.visibility === "public") void loadPreviews(upload.published_deck_id, requestNumber)
     setEditFile(null)
     setEditAgreed(false)
     setFileInputKey((key) => key + 1)
@@ -250,7 +330,12 @@ export default function AccountPage() {
 
   function cancelDeckEdit() {
     if (editSaving) return
+    previewRequestRef.current += 1
     setEditingUploadId(null)
+    setSavedPreviews([])
+    setPreviewFiles(Array(5).fill(null))
+    setPreviewDeletes([])
+    setPreviewError("")
     setEditError("")
   }
 
@@ -285,11 +370,33 @@ export default function AccountPage() {
       setEditError("공개 상태와 저작권 동의를 확인해 주세요.")
       return
     }
+    if (previewLoading) {
+      setEditError("미리보기 정보를 불러온 다음 저장해 주세요.")
+      return
+    }
+    const previewUpdates: PreviewUpdate[] = PREVIEW_SLOTS.flatMap((slot) => {
+      const file = previewFiles[slot - 1]
+      if (file) return [{ slot, action: "upload" as const, file }]
+      if (previewDeletes.includes(slot)) return [{ slot, action: "delete" as const }]
+      return []
+    })
+    if (previewUpdates.length > 0 && (currentUpload?.visibility !== "public" || !currentUpload.published_deck_id)) {
+      setEditError("공개 중인 본인 덱만 미리보기를 수정할 수 있습니다.")
+      return
+    }
+    if (previewUpdates.some(({ file }) => file &&
+      (!PREVIEW_TYPES.includes(file.type) || file.size < 32 || file.size > MAX_PREVIEW_BYTES))) {
+      setEditError("미리보기 이미지 형식이나 용량을 확인해 주세요.")
+      return
+    }
+
     editLock.current = true
     setEditSaving(true)
     let fileSaved = false
     let fileWarning = ""
     let fileRequestStarted = false
+    let metadataSaved = false
+    const previewSucceeded: number[] = []
     try {
       const { data: sessionData, error: sessionError } = await supabase.auth.getSession()
       const accessToken = sessionData.session?.access_token
@@ -364,10 +471,69 @@ export default function AccountPage() {
             }
           : upload
       ))
+      metadataSaved = true
+
+      // 서버는 여러 종류의 변경사항을 하나의 트랜잭션으로 처리하지 않습니다.
+      // 실패한 이미지 슬롯만 남겨 재시도할 수 있도록 합니다.
+      const failedSlots: number[] = []
+      const previewWarnings: string[] = []
+      for (const update of previewUpdates) {
+        try {
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${accessToken}`,
+            "x-deck-id": currentUpload!.published_deck_id!,
+            "x-preview-slot": String(update.slot),
+          }
+          if (update.action === "upload" && update.file) headers["Content-Type"] = update.file.type
+          const imageResponse = await fetch("/api/deck-previews", {
+            method: update.action === "upload" ? "POST" : "DELETE",
+            headers,
+            body: update.action === "upload" ? update.file : undefined,
+            cache: "no-store",
+          })
+          const imageResult = (await imageResponse.json()) as {
+            success?: boolean; error?: string; cleanupWarning?: boolean
+          }
+          if (!imageResponse.ok || imageResult.success !== true) {
+            failedSlots.push(update.slot)
+            previewWarnings.push(`${update.slot}번: ${imageResult.error || "저장에 실패했습니다."}`)
+          } else {
+            previewSucceeded.push(update.slot)
+            if (imageResult.cleanupWarning) previewWarnings.push(`${update.slot}번: 이전 이미지 파일 정리 확인 필요`)
+          }
+        } catch {
+          failedSlots.push(update.slot)
+          previewWarnings.push(`${update.slot}번: 요청 결과를 확인할 수 없습니다. 다시 시도하기 전 상세 페이지를 확인해 주세요.`)
+        }
+      }
+      if (previewSucceeded.length) {
+        setPreviewFiles((previous) => previous.map((file, index) =>
+          previewSucceeded.includes(index + 1) ? null : file
+        ))
+        setPreviewDeletes((previous) => previous.filter((slot) => !previewSucceeded.includes(slot)))
+      }
+      if (currentUpload?.published_deck_id) {
+        previewRequestRef.current += 1
+        await loadPreviews(currentUpload.published_deck_id, previewRequestRef.current)
+      }
+      const savedMessage = (fileSaved ? "덱 정보와 APKG 파일이 수정되었습니다." : "덱 정보가 수정되었습니다.") +
+        (previewSucceeded.length ? ` 미리보기 ${previewSucceeded.length}칸 저장 완료.` : "") + fileWarning
+      if (failedSlots.length) {
+        setEditNotice({ id: uploadId, text: savedMessage })
+        setEditError("일부 미리보기 저장 실패: " + previewWarnings.join(" / ") + " 실패한 칸만 다시 저장할 수 있어요.")
+        return
+      }
+      previewRequestRef.current += 1
       setEditingUploadId(null)
-      setEditNotice({ id: uploadId, text: (fileSaved ? "덱 정보와 APKG 파일이 수정되었습니다." : "덱 정보가 수정되었습니다.") + fileWarning })
+      setEditNotice({ id: uploadId, text: savedMessage + (previewWarnings.length ? " " + previewWarnings.join(" / ") : "") })
     } catch {
-      setEditError(fileSaved ? "파일은 교체됐지만 덱 정보 저장 결과를 확인하지 못했습니다. 다시 확인해 주세요." : fileRequestStarted ? "파일 교체 결과를 확인하지 못했습니다. 공개 덱의 다운로드 파일을 확인한 후 다시 시도해 주세요." : "연결 오류가 발생했습니다. 다시 시도해 주세요.")
+      setEditError(metadataSaved
+        ? "덱 정보는 저장됐지만 이후 처리 결과를 확인하지 못했습니다. 공개 덱을 확인해 주세요."
+        : fileSaved
+          ? "파일은 교체됐지만 덱 정보 저장 결과를 확인하지 못했습니다. 다시 확인해 주세요."
+          : fileRequestStarted
+            ? "파일 교체 결과를 확인하지 못했습니다. 공개 덱의 다운로드 파일을 확인한 후 다시 시도해 주세요."
+            : "연결 오류가 발생했습니다. 다시 시도해 주세요.")
     } finally {
       editLock.current = false
       setEditSaving(false)
@@ -638,6 +804,70 @@ export default function AccountPage() {
                               )}
                             </div>
                           )}
+                          {isPublic && (
+                            <div className="space-y-3 rounded-lg border border-gray-200 bg-white p-3">
+                              <div>
+                                <h5 className="text-sm font-bold text-gray-800">미리보기 이미지 수정 (선택)</h5>
+                                <p className="mt-1 text-xs leading-5 text-gray-500">
+                                  1~5번 슬롯 · PNG/JPG/WebP · 각 1.9MB 이하. 선택하지 않은 슬롯은 그대로 유지돼요.
+                                  삭제는 저장 버튼을 누를 때 적용되며 자동 복원되지 않아요.
+                                </p>
+                              </div>
+                              {previewLoading ? (
+                                <p className="text-sm text-gray-500">현재 미리보기를 불러오는 중...</p>
+                              ) : (
+                                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                                  {PREVIEW_SLOTS.map((slot) => {
+                                    const previous = savedPreviews.find((image) => image.slot === slot)
+                                    const localFile = previewFiles[slot - 1]
+                                    const localUrl = previewLocalUrls[slot - 1]
+                                    const markedForDelete = previewDeletes.includes(slot)
+                                    return (
+                                      <div key={slot} className="min-w-0 rounded-xl border border-gray-200 bg-gray-50 p-2">
+                                        <p className="mb-2 text-center text-xs font-semibold text-gray-700">{slot}번</p>
+                                        <div className="flex aspect-[3/4] items-center justify-center overflow-hidden rounded-lg bg-white">
+                                          {(localUrl || (!markedForDelete && previous?.signedUrl)) ? (
+                                            // 업로드할 로컬 이미지 또는 서버가 발급한 만료형 미리보기 URL입니다.
+                                            // eslint-disable-next-line @next/next/no-img-element
+                                            <img src={localUrl || previous?.signedUrl} alt={`${slot}번 미리보기`} className="h-full w-full object-contain" />
+                                          ) : (
+                                            <span className="text-center text-xs text-gray-400">{markedForDelete ? "삭제 예정" : "빈 슬롯"}</span>
+                                          )}
+                                        </div>
+                                        <p className="mt-2 truncate text-center text-xs text-gray-500">
+                                          {localFile ? "새 이미지 선택됨" : markedForDelete ? "저장 시 삭제" : previous?.source === "manual" ? "직접 등록" : previous?.source === "automatic" ? "자동 생성" : "등록 없음"}
+                                        </p>
+                                        <label className="mt-2 block cursor-pointer rounded-md bg-blue-50 px-2 py-2 text-center text-xs font-semibold text-blue-700 hover:bg-blue-100">
+                                          {previous ? "이미지 교체" : "이미지 추가"}
+                                          <input type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+                                            disabled={editSaving || previewLoading}
+                                            className="sr-only"
+                                            onChange={(event) => {
+                                              choosePreview(slot, event.target.files?.[0] ?? null)
+                                              event.currentTarget.value = ""
+                                            }} />
+                                        </label>
+                                        {(previous || localFile || markedForDelete) && (
+                                          <button type="button" disabled={editSaving || previewLoading}
+                                            onClick={() => {
+                                              if (markedForDelete) togglePreviewDelete(slot)
+                                              else if (localFile) choosePreview(slot, null)
+                                              else togglePreviewDelete(slot)
+                                            }}
+                                            className="mt-1 w-full py-1 text-xs font-medium text-red-600 hover:underline disabled:opacity-50">
+                                            {markedForDelete ? "삭제 취소" : localFile ? "선택 취소" : "이미지 삭제"}
+                                          </button>
+                                        )}
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              )}
+                              {previewError && (
+                                <p role="alert" className="rounded-lg bg-amber-50 p-2 text-xs text-amber-800">{previewError}</p>
+                              )}
+                            </div>
+                          )}
                           {editError && (
                             <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{editError}</p>
                           )}
@@ -670,7 +900,7 @@ export default function AccountPage() {
             )}
 
             <p className="mt-5 text-xs leading-5 text-gray-500">
-              공개 완료된 덱의 정보를 수정하고 공개 중인 덱의 APKG 파일을 교체할 수 있어요. 수동 미리보기 수정은 다음 단계에서 제공할 예정이에요.
+              공개 완료된 덱의 정보와 APKG 파일, 미리보기 이미지를 수정할 수 있어요. 일부 항목이 실패하면 성공한 변경사항은 유지될 수 있습니다.
             </p>
           </section>
         )}
