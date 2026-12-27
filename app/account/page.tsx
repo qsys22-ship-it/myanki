@@ -115,17 +115,19 @@ export default function AccountPage() {
       })
       const result = (await response.json()) as {
         success?: boolean; error?: string
-        images?: { slot?: number; signedUrl?: string; source?: string }[]
+        images?: { slot?: number; url?: string; signedUrl?: string; source?: string }[]
       }
       if (!response.ok || result.success !== true || !Array.isArray(result.images)) {
         throw new Error(result.error || "현재 미리보기 목록을 가져오지 못했습니다.")
       }
       if (previewRequestRef.current !== requestNumber) return
-      setSavedPreviews(result.images.flatMap((image) =>
-        Number.isInteger(image.slot) && image.slot! >= 1 && image.slot! <= 5 && typeof image.signedUrl === "string"
-          ? [{ slot: image.slot!, signedUrl: image.signedUrl, source: image.source ?? "unknown" }]
+      setSavedPreviews(result.images.flatMap((image) => {
+        // API의 실제 응답 필드는 url입니다. 이전 signedUrl 형식도 호환합니다.
+        const imageUrl = image.url ?? image.signedUrl
+        return Number.isInteger(image.slot) && image.slot! >= 1 && image.slot! <= 5 && typeof imageUrl === "string" && imageUrl.length > 0
+          ? [{ slot: image.slot!, signedUrl: imageUrl, source: image.source ?? "unknown" }]
           : []
-      ))
+      }))
     } catch (error) {
       if (previewRequestRef.current === requestNumber) {
         setPreviewError(error instanceof Error ? error.message : "미리보기 조회에 실패했습니다.")
