@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import PreviewSlider from "./PreviewSlider";
 import ReportDeckButton from "./ReportDeckButton";
+import DeckLikeButton from "./DeckLikeButton";
 export const instant = false
 type Deck = {
   id: number | string
@@ -144,7 +145,10 @@ export default async function DeckDetailPage({ params }: PageProps) {
         ) : (
           <div className="space-y-6">
             <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
-              <span className="inline-block rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">{deck.category || '기타'}</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                <span className="inline-block rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">{deck.category || '기타'}</span>
+                <DeckLikeButton deckId={String(deck.id)} />
+              </div>
               <h1 className="mt-4 text-2xl font-extrabold text-gray-900 sm:text-3xl">{deck.title}</h1>
               <p className="mt-4 whitespace-pre-wrap text-sm leading-7 text-gray-600">{deck.description || '덱 설명은 아직 등록되지 않았어요.'}</p>
             </section>
