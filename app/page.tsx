@@ -16,7 +16,12 @@ type Deck = {
 }
 
 type Profile = { id: string; nickname: string | null }
-type SortMode = 'latest' | 'downloads' | 'views'
+const sortOptions = [
+  { value: 'latest', label: '최신순', title: '최근 등록된 덱부터' },
+  { value: 'views', label: '조회순', title: '조회수가 많은 덱부터' },
+  { value: 'downloads', label: '인기순', title: '다운로드 수가 많은 덱부터' },
+] as const
+type SortMode = (typeof sortOptions)[number]['value']
 
 const categories = [
   '전체', '영어·외국어', '일본어·JLPT', '중국어', '기타어학', '공무원',
@@ -69,6 +74,67 @@ function metricValue(value?: number | null) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : -1
 }
 
+function newestFirst(a: Deck, b: Deck) {
+  const aTime = Date.parse(a.created_at ?? '')
+  const bTime = Date.parse(b.created_at ?? '')
+  const difference = (Number.isFinite(bTime) ? bTime : 0) - (Number.isFinite(aTime) ? aTime : 0)
+  return difference || String(a.id).localeCompare(String(b.id))
+}
+
+// 목록 페이지를 나누기 전에 검색·카테고리에 해당하는 덱 전체를 정렬합니다.
+// 집계값이 없는 덱은 실제 0회인 덱보다 뒤에 표시합니다.
+function compareDecks(a: Deck, b: Deck, mode: SortMode) {
+  if (mode === 'latest') return newestFirst(a, b)
+  const key = mode === 'views' ? 'view_count' : 'download_count'
+  return metricValue(b[key]) - metricValue(a[key]) || newestFirst(a, b)
+}
+
+function sortDescription(decks: Deck[], mode: SortMode) {
+  if (mode === 'latest' || decks.length === 0) return ''
+  const key = mode === 'views' ? 'view_count' : 'download_count'
+  const metric = mode === 'views' ? '조회수' : '다운로드 수'
+  if (metricValue(decks[0]?.[key]) < 0) {
+    return `${metric} 기록이 없어 최신순으로 표시하고 있어요.`
+  }
+  const partial = metricValue(decks[decks.length - 1]?.[key]) < 0
+  const intro = mode === 'views' ? '조회수가 많은 순서예요.' : '인기순은 다운로드 수가 많은 순서예요.'
+  return intro + (partial ? ' 기록이 없는 덱은 맨 뒤에 표시해요.' : ' 같은 횟수라면 최근에 등록한 덱이 먼저 나와요.')
+}
+
+// 한 번에 받을 수 있는 행 수보다 덱이 많아도 목록 전체를 비교합니다.
+async function fetchDecks(baseUrl: string, apiKey: string, signal: AbortSignal): Promise<Deck[]> {
+  const url = new URL(`${baseUrl}/rest/v1/decks`)
+  url.searchParams.set('select', '*')
+  url.searchParams.set('is_published', 'eq.true')
+  url.searchParams.set('order', 'id.asc')
+  const limit = 500
+  url.searchParams.set('limit', String(limit))
+  const all: Deck[] = []
+  let expected: number | undefined
+  let cursor = ''
+
+  while (true) {
+    const headers: Record<string, string> = { apikey: apiKey }
+    if (!cursor) headers.Prefer = 'count=exact'
+    else url.searchParams.set('id', `gt.${cursor}`)
+    const response = await fetch(url.toString(), { headers, cache: 'no-store', signal })
+    if (!response.ok) throw new Error(`서버 응답 오류: ${response.status}`)
+    const rows: Deck[] = await response.json()
+    if (!Array.isArray(rows)) throw new Error('덱 목록을 확인하지 못했어요.')
+    if (!rows.length) break
+    if (!cursor) {
+      const total = response.headers.get('content-range')?.split('/')[1]
+      if (total && /^\d+$/.test(total)) expected = Number(total)
+    }
+    const next = String(rows[rows.length - 1].id)
+    if (cursor && next === cursor) throw new Error('덱 목록을 다시 불러와 주세요.')
+    all.push(...rows)
+    if (expected !== undefined ? all.length >= expected : rows.length < limit) break
+    cursor = next
+  }
+  return all
+}
+
 export default function Home() {
   const [decks, setDecks] = useState<Deck[]>([])
   const [nicknames, setNicknames] = useState<Record<string, string>>({})
@@ -81,58 +147,67 @@ export default function Home() {
 
   useEffect(() => {
     let active = true
+    let current: AbortController | undefined
     async function loadDecks() {
+      current?.abort()
+      const controller = new AbortController()
+      current = controller
+      const { signal } = controller
       try {
         const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
         const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-        const response = await fetch(`${supabaseUrl}/rest/v1/decks?select=*&is_published=eq.true`, {
-          headers: { apikey: supabaseKey },
-          cache: 'no-store',
-        })
-        if (!response.ok) throw new Error(`서버 응답 오류: ${response.status}`)
-        const data: Deck[] = await response.json()
-        if (!active) return
-        const list = Array.isArray(data) ? data : []
+        const list = await fetchDecks(supabaseUrl, supabaseKey, signal)
+        if (!active || signal.aborted) return
         setDecks(list)
+        setError('')
+        setLoading(false)
 
-        // 조회 권한이 있는 공개 프로필에 한해 업로더 닉네임을 표시합니다.
-        // 권한이 없으면 닉네임을 추정하거나 이메일을 노출하지 않습니다.
+        // 공개 프로필만 조회합니다. 닉네임 요청이 실패해도 덱 목록은 유지합니다.
         const ids = Array.from(new Set(list.map((deck) => deck.uploader_id).filter(
           (id): id is string => typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id),
         )))
-        if (ids.length > 0) {
+        const names: Record<string, string> = {}
+        for (let i = 0; i < ids.length; i += 50) {
+          if (signal.aborted) return
+          const profileUrl = new URL(`${supabaseUrl}/rest/v1/profiles`)
+          profileUrl.searchParams.set('select', 'id,nickname')
+          profileUrl.searchParams.set('id', `in.(${ids.slice(i, i + 50).join(',')})`)
           try {
-            const profileUrl = new URL(`${supabaseUrl}/rest/v1/profiles`)
-            profileUrl.searchParams.set('select', 'id,nickname')
-            profileUrl.searchParams.set('id', `in.(${ids.join(',')})`)
-            const profileResponse = await fetch(profileUrl.toString(), {
-              headers: { apikey: supabaseKey },
-              cache: 'no-store',
+            const response = await fetch(profileUrl.toString(), {
+              headers: { apikey: supabaseKey }, cache: 'no-store', signal,
             })
-            if (profileResponse.ok) {
-              const profiles = (await profileResponse.json()) as Profile[]
-              if (active && Array.isArray(profiles)) {
-                setNicknames(Object.fromEntries(profiles.filter((profile) =>
-                  typeof profile.id === 'string' && typeof profile.nickname === 'string',
-                ).map((profile) => [profile.id, profile.nickname || ''])))
+            if (!response.ok) continue
+            const profiles: Profile[] = await response.json()
+            if (!Array.isArray(profiles)) continue
+            for (const profile of profiles) {
+              if (typeof profile.id === 'string' && typeof profile.nickname === 'string') {
+                names[profile.id] = profile.nickname
               }
             }
           } catch {
-            // 프로필 조회 실패가 덱 목록을 가리지 않도록 처리합니다.
+            if (signal.aborted) return
           }
         }
+        if (active && !signal.aborted) setNicknames(names)
       } catch (err) {
-        if (active) setError(err instanceof Error ? err.message : '데이터를 불러오지 못했어요.')
+        if (active && !signal.aborted) setError(err instanceof Error ? err.message : '데이터를 불러오지 못했어요.')
       } finally {
-        if (active) setLoading(false)
+        if (active && !signal.aborted) setLoading(false)
       }
     }
-    void loadDecks()
-    return () => { active = false }
-  }, [])
 
-  const downloadSortAvailable = decks.length > 0 && decks.every((deck) => metricValue(deck.download_count) >= 0)
-  const viewSortAvailable = decks.length > 0 && decks.every((deck) => metricValue(deck.view_count) >= 0)
+    // 상세 화면에서 뒤로 가기로 복귀했을 때 통계를 다시 읽습니다.
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) void loadDecks()
+    }
+    void loadDecks()
+    window.addEventListener('pageshow', onPageShow)
+    return () => {
+      active = false
+      current?.abort()
+      window.removeEventListener('pageshow', onPageShow)
+    }
+  }, [])
 
   const visibleDecks = useMemo(() => {
     const keyword = query.trim().toLowerCase()
@@ -140,22 +215,10 @@ export default function Home() {
       const content = `${deck.title} ${deck.description || ''} ${deck.category || ''}`.toLowerCase()
       return matchesCategory(deck, selected) && (!keyword || content.includes(keyword))
     })
-    result.sort((a, b) => {
-      if (sort === 'downloads' && downloadSortAvailable) {
-        const difference = metricValue(b.download_count) - metricValue(a.download_count)
-        if (difference !== 0) return difference
-      }
-      if (sort === 'views' && viewSortAvailable) {
-        const difference = metricValue(b.view_count) - metricValue(a.view_count)
-        if (difference !== 0) return difference
-      }
-      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0
-      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0
-      return (Number.isFinite(bTime) ? bTime : 0) - (Number.isFinite(aTime) ? aTime : 0)
-    })
-    return result
-  }, [decks, query, selected, sort, downloadSortAvailable, viewSortAvailable])
+    return result.sort((a, b) => compareDecks(a, b, sort))
+  }, [decks, query, selected, sort])
 
+  const sortHint = sortDescription(visibleDecks, sort)
   const totalPages = Math.max(1, Math.ceil(visibleDecks.length / PAGE_SIZE))
   const currentPage = Math.min(page, totalPages)
   const pageDecks = visibleDecks.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
@@ -213,18 +276,28 @@ export default function Home() {
               <h2 className="text-xl font-bold">무료 안키 덱 둘러보기</h2>
               <p className="mt-1 text-sm text-gray-500">제목을 누르면 덱 설명과 미리보기를 볼 수 있어요.</p>
             </div>
-            <div className="flex items-center gap-3">
+            <div className="ml-auto flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end sm:gap-3">
               <span className="text-sm text-gray-500">검색 결과 {visibleDecks.length}개</span>
-              <label className="flex items-center gap-2 text-sm text-gray-600">
-                <span className="sr-only">덱 정렬</span>
-                <select value={sort} onChange={(event) => { setSort(event.target.value as SortMode); setPage(1) }}
-                  className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-700">
-                  <option value="latest">최신순</option>
-                  <option value="downloads" disabled={!downloadSortAvailable}>다운로드순{downloadSortAvailable ? '' : ' (집계 준비 중)'}</option>
-                  <option value="views" disabled={!viewSortAvailable}>조회순{viewSortAvailable ? '' : ' (집계 준비 중)'}</option>
-                </select>
-              </label>
+              <div role="group" aria-label="덱 정렬" className="ml-auto inline-flex rounded-xl border border-gray-200 bg-white p-1">
+                {sortOptions.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    title={option.title}
+                    aria-pressed={sort === option.value}
+                    onClick={() => { setSort(option.value); setPage(1) }}
+                    className={`min-h-10 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 sm:px-4 ${sort === option.value
+                      ? 'bg-blue-600 text-white'
+                      : 'text-gray-600 hover:bg-blue-50 hover:text-blue-700'}`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
             </div>
+          </div>
+          <div role="status" aria-live="polite">
+            {sortHint && <p className="-mt-2 mb-4 text-right text-xs leading-5 text-gray-500">{sortHint}</p>}
           </div>
 
           {error && <div role="alert" className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">연결 오류: {error}</div>}
@@ -255,8 +328,8 @@ export default function Home() {
                       </div>
                       <span className="hidden truncate text-sm text-gray-600 md:block" title={authorLabel(deck)}>{authorLabel(deck)}</span>
                       <span className="hidden text-xs text-gray-500 md:block">{dateLabel(deck.created_at)}</span>
-                      <span className="hidden text-right text-sm tabular-nums text-gray-500 md:block" title="조회수 집계가 아직 연결되지 않았을 수 있어요">{metricLabel(deck.view_count)}</span>
-                      <span className="hidden text-right text-sm tabular-nums font-semibold text-gray-700 md:block" title="다운로드 집계가 아직 연결되지 않았을 수 있어요">{metricLabel(deck.download_count)}</span>
+                      <span className="hidden text-right text-sm tabular-nums text-gray-500 md:block">{metricLabel(deck.view_count)}</span>
+                      <span className="hidden text-right text-sm tabular-nums font-semibold text-gray-700 md:block">{metricLabel(deck.download_count)}</span>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 md:hidden">
                         <span className="max-w-[140px] truncate">{authorLabel(deck)}</span>
                         <span>{dateLabel(deck.created_at)}</span>
@@ -281,7 +354,7 @@ export default function Home() {
                 className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium disabled:opacity-40">다음</button>
             </nav>
           )}
-          <p className="mt-3 text-xs text-gray-500">조회수·다운로드 수는 실제 집계값이 있는 덱에만 표시돼요. 아직 집계되지 않은 항목은 —로 표시합니다.</p>
+          <p className="mt-3 text-xs text-gray-500">아직 집계되지 않은 항목은 —로 표시해요.</p>
         </section>
 
         <section className="mt-14 rounded-2xl bg-blue-50 p-6 sm:p-8">
