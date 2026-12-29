@@ -1,4 +1,6 @@
 import Link from 'next/link'
+import Script from 'next/script'
+import { createElement } from 'react'
 import PreviewSlider from "./PreviewSlider";
 import ReportDeckButton from "./ReportDeckButton";
 import DeckLikeButton from "./DeckLikeButton";
@@ -48,6 +50,124 @@ function getDownloadUrl(fileUrl: string, title: string): string {
     return fileUrl
   }
 }
+
+// 집계 코드는 고정된 문자열입니다. 덱 ID는 React가 렌더링한 data 속성에서 읽습니다.
+// Next.js에서 화면을 이동해도 새로 표시된 덱마다 연결하고, 떠날 때 리스너를 해제합니다.
+const deckMetricsScript = String.raw`
+(() => {
+  const tag = 'myanki-deck-metrics'
+  if (!window.customElements || customElements.get(tag)) return
+
+  const storageKey = 'myanki.deckVisit.v1'
+  const idleLimit = 30 * 60 * 1000
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const pending = new Set()
+  let memoryVisit = null
+
+  // 회원 정보와 무관한 임시 ID를 같은 사이트의 탭끼리 공유합니다.
+  function getVisitId() {
+    const now = Date.now()
+    let visit = memoryVisit
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || 'null')
+      if (saved && uuid.test(saved.id) && Number.isFinite(saved.last)) visit = saved
+    } catch {
+      // 저장소를 쓸 수 없으면 현재 화면의 메모리만 이용합니다.
+    }
+    if (!visit || visit.last > now || now - visit.last >= idleLimit) {
+      visit = { id: crypto.randomUUID(), last: now }
+    }
+    memoryVisit = { id: visit.id, last: now }
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(memoryVisit))
+    } catch {
+      // 저장 공간이 부족해도 파일 다운로드는 그대로 진행합니다.
+    }
+    return memoryVisit.id
+  }
+
+  async function record(deckId, type) {
+    const key = deckId + ':' + type
+    if (pending.has(key)) return
+    pending.add(key)
+    try {
+      const response = await fetch('/api/deck-metrics', {
+        method: 'POST',
+        mode: 'same-origin',
+        cache: 'no-store',
+        keepalive: true,
+        headers: {
+          'x-deck-id': deckId,
+          'x-deck-event': type,
+          'x-deck-visit': getVisitId()
+        }
+      })
+      if (!response.ok) console.warn('덱 집계 응답 오류', response.status)
+    } catch {
+      // 이미 서버에 반영됐을 수 있어 자동으로 다시 보내지 않습니다.
+      console.warn('덱 집계 요청을 확인하지 못했어요.')
+    } finally {
+      pending.delete(key)
+    }
+  }
+
+  customElements.define(tag, class extends HTMLElement {
+    connectedCallback() {
+      const deckId = this.dataset.deckId
+      const section = this.parentElement
+      if (!section || !uuid.test(deckId)) return
+
+      const onDownload = (event) => {
+        if (!event.isTrusted || event.defaultPrevented) return
+        if (event.type === 'auxclick' && event.button !== 1) return
+        if (!(event.target instanceof Element)) return
+        const link = event.target.closest('a[data-deck-download][href]')
+        if (link && section.contains(link)) void record(deckId, 'download')
+      }
+      section.addEventListener('click', onDownload)
+      section.addEventListener('auxclick', onDownload)
+
+      // 백그라운드 탭, 사전 렌더링, 숨겨진 이전 화면은 조회로 세지 않습니다.
+      let sent = false
+      let observer
+      const onVisible = () => {
+        if (sent || !this.isConnected || document.visibilityState !== 'visible') return
+        if (document.prerendering || !section.getClientRects().length) return
+        sent = true
+        observer?.disconnect()
+        void record(deckId, 'view')
+      }
+      const onPageShow = (event) => {
+        if (event.persisted) {
+          sent = false
+          onVisible()
+        }
+      }
+      document.addEventListener('visibilitychange', onVisible)
+      document.addEventListener('prerenderingchange', onVisible)
+      window.addEventListener('pageshow', onPageShow)
+      if (window.ResizeObserver) {
+        observer = new ResizeObserver(onVisible)
+        observer.observe(section)
+      }
+      onVisible()
+
+      this.cleanup = () => {
+        observer?.disconnect()
+        section.removeEventListener('click', onDownload)
+        section.removeEventListener('auxclick', onDownload)
+        document.removeEventListener('visibilitychange', onVisible)
+        document.removeEventListener('prerenderingchange', onVisible)
+        window.removeEventListener('pageshow', onPageShow)
+      }
+    }
+
+    disconnectedCallback() {
+      this.cleanup?.()
+    }
+  })
+})()
+`
 
 export default async function DeckDetailPage({ params }: PageProps) {
   const { id } = await params
@@ -160,27 +280,36 @@ export default async function DeckDetailPage({ params }: PageProps) {
 
             <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
               <h2 className="text-lg font-bold">덱 다운로드</h2>
-             <p className="mt-2 text-sm text-gray-600">
-  {deck.file_url
-    ? "이 덱의 Anki 파일(.apkg)을 다운로드할 수 있습니다."
-    : "아직 다운로드 파일이 등록되지 않았습니다."}
-</p>
+              <p className="mt-2 text-sm text-gray-600">
+                {deck.file_url
+                  ? "이 덱의 Anki 파일(.apkg)을 다운로드할 수 있습니다."
+                  : "아직 다운로드 파일이 등록되지 않았습니다."}
+              </p>
               {deck.file_url ? (
-  <a
-    href={getDownloadUrl(deck.file_url, deck.title)}
-    className="mt-5 inline-block rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700"
-  >
-    덱 다운로드 (.apkg)
-  </a>
-) : (
-  <button
-    type="button"
-    disabled
-    className="mt-5 cursor-not-allowed rounded-lg bg-gray-200 px-5 py-3 text-sm font-semibold text-gray-500"
-  >
-    다운로드 준비 중
-  </button>
-)}
+                <a
+                  data-deck-download="true"
+                  href={getDownloadUrl(deck.file_url, deck.title)}
+                  className="mt-5 inline-block rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700"
+                >
+                  덱 다운로드 (.apkg)
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="mt-5 cursor-not-allowed rounded-lg bg-gray-200 px-5 py-3 text-sm font-semibold text-gray-500"
+                >
+                  다운로드 준비 중
+                </button>
+              )}
+              {createElement('myanki-deck-metrics', {
+                key: String(deck.id),
+                hidden: true,
+                'data-deck-id': String(deck.id),
+              })}
+              <Script id="myanki-deck-metrics-v1" strategy="afterInteractive">
+                {deckMetricsScript}
+              </Script>
             </section>
 
             <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
