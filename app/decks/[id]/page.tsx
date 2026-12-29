@@ -4,6 +4,7 @@ import { createElement } from 'react'
 import PreviewSlider from "./PreviewSlider";
 import ReportDeckButton from "./ReportDeckButton";
 import DeckLikeButton from "./DeckLikeButton";
+import DeckComments from "./DeckComments";
 export const instant = false
 type Deck = {
   id: number | string
@@ -311,6 +312,8 @@ export default async function DeckDetailPage({ params }: PageProps) {
                 {deckMetricsScript}
               </Script>
             </section>
+
+            <DeckComments deckId={String(deck.id)} />
 
             <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
               <h2 className="text-lg font-bold">이 덱에 문제가 있나요?</h2>
