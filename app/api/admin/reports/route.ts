@@ -1,185 +1,179 @@
-import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
-import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
+import { NextResponse } from "next/server"
+import { createClient } from "@supabase/supabase-js"
+import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin"
 
-// app/api/admin/reports/route.ts
-// 신고 목록 조회와 처리 상태 변경은 관리자 본인만 수행할 수 있습니다.
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// app/api/admin/reports/route.ts · 150-2
+// 기존 요청은 덱 신고만 반환합니다. 새 관리 화면은 queue와 status, page를 지정합니다.
+const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
+const statuses = new Set(["pending", "reviewing", "resolved", "dismissed"])
+type Admin = ReturnType<typeof getSupabaseAdmin>
+type Queue = "deck" | "community"
+type Row = { id: string; deck_id?: string; status: string; created_at: string }
+const table = (q: Queue) => (q === "deck" ? "deck_reports" : "community_reports")
+const deckFields = "id,deck_id,reason,details,status,created_at"
+const communityFields =
+  "id,source_kind,source_id,parent_id,board,nickname,reason,title_snapshot,body_snapshot,details,status,created_at,updated_at"
 
-const ALLOWED_STATUSES = new Set([
-  "pending",
-  "reviewing",
-  "resolved",
-  "dismissed",
-]);
-
-type AdminCheck =
-  | { admin: ReturnType<typeof getSupabaseAdmin>; error: null }
-  | { admin: null; error: NextResponse };
-
-function reply(data: Record<string, unknown>, status = 200) {
-  return NextResponse.json(data, {
+function reply(value: Record<string, unknown>, status = 200) {
+  return NextResponse.json(value, {
     status,
-    headers: { "Cache-Control": "no-store" },
-  });
+    headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  })
+}
+const fail = (error: string, status = 503) => reply({ error }, status)
+const unavailable = () => fail("신고 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.")
+
+async function authorize(request: Request): Promise<Admin | Response> {
+  const token = request.headers.get("authorization")?.match(/^Bearer ([^\s,]+)$/i)?.[1]
+  if (!token || token.length > 8192) return fail("로그인해 주세요.", 401)
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  const adminId = process.env.ADMIN_USER_ID?.trim()
+  if (!url || !anon || !adminId || !uuid.test(adminId)) return fail("관리자 설정을 확인해 주세요.")
+  const auth = createClient(url, anon, {
+    auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
+  })
+  const { data, error } = await auth.auth.getUser(token)
+  if (error || !data.user) {
+    if (error?.status === 429 || (error?.status ?? 0) >= 500) return unavailable()
+    return fail("다시 로그인해 주세요.", 401)
+  }
+  if (data.user.id !== adminId.toLowerCase() || ("is_anonymous" in data.user && data.user.is_anonymous)) {
+    return fail("관리자 계정으로만 확인할 수 있어요.", 403)
+  }
+  return getSupabaseAdmin()
 }
 
-async function verifyAdmin(request: Request): Promise<AdminCheck> {
-  const authorization = request.headers.get("authorization");
-  if (!authorization?.startsWith("Bearer ")) {
-    return { admin: null, error: reply({ error: "로그인이 필요합니다." }, 401) };
-  }
+async function addDetails(admin: Admin, rows: Row[]) {
+  const ids = Array.from(new Set(rows.flatMap((r) => (r.deck_id ? [r.deck_id] : []))))
+  if (!ids.length) return rows
+  const [decks, uploads] = await Promise.all([
+    admin.from("decks").select("id,title,is_published").in("id", ids),
+    admin.from("deck_uploads").select("id,published_deck_id").in("published_deck_id", ids),
+  ])
+  if (decks.error || uploads.error) throw new Error("deck")
+  return rows.map((row) => {
+    const deck = decks.data?.find((d) => d.id === row.deck_id)
+    return {
+      ...row,
+      deck_title: deck?.title ?? "삭제되었거나 찾을 수 없는 덱",
+      is_published: deck?.is_published ?? null,
+      upload_id: uploads.data?.find((u) => u.published_deck_id === row.deck_id)?.id ?? null,
+    }
+  })
+}
 
-  const token = authorization.slice(7).trim();
-  if (!token || token.length > 8192) {
-    return { admin: null, error: reply({ error: "인증 정보가 올바르지 않습니다." }, 401) };
-  }
-
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  const adminUserId = process.env.ADMIN_USER_ID;
-
-  if (!url || !anonKey || !adminUserId) {
-    return { admin: null, error: reply({ error: "관리자 서버 설정을 확인해 주세요." }, 503) };
-  }
-
-  const authClient = createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-
-  const { data, error } = await authClient.auth.getUser(token);
-  if (error || !data.user) {
-    return { admin: null, error: reply({ error: "로그인 정보가 만료되었습니다." }, 401) };
-  }
-
-  if (data.user.id !== adminUserId) {
-    return { admin: null, error: reply({ error: "관리자만 접근할 수 있습니다." }, 403) };
-  }
-
-  return { admin: getSupabaseAdmin(), error: null };
+async function pendingCount(admin: Admin, queue: Queue) {
+  const { count, error } = await admin
+    .from(table(queue))
+    .select("id", { count: "exact", head: true })
+    .eq("status", "pending")
+  if (error) return null
+  return count
 }
 
 export async function GET(request: Request) {
   try {
-    const check = await verifyAdmin(request);
-    if (check.error) return check.error;
-    const admin = check.admin;
-
-    const { data: reports, error: reportsError } = await admin
-      .from("deck_reports")
-      .select("id,deck_id,reason,details,status,created_at")
+    const admin = await authorize(request)
+    if (admin instanceof Response) return admin
+    const params = new URL(request.url).searchParams
+    const queue = params.get("queue") ?? "deck"
+    const status = params.get("status") ?? "all"
+    const rawPage = params.get("page") ?? "1"
+    if (
+      (queue !== "deck" && queue !== "community") ||
+      (status !== "all" && !statuses.has(status)) ||
+      !/^[1-9]\d{0,5}$/.test(rawPage)
+    )
+      return fail("조회 조건을 확인해 주세요.", 400)
+    const legacy = !params.has("queue")
+    const page = Number(rawPage)
+    const limit = legacy ? 100 : 20
+    const start = (page - 1) * limit
+    let query = admin
+      .from(table(queue))
+      .select(queue === "deck" ? deckFields : communityFields, { count: "exact" })
+    if (status !== "all") query = query.eq("status", status)
+    const result = await query
       .order("created_at", { ascending: false })
-      .limit(100);
-
-    if (reportsError) {
-      console.error("관리자 신고 목록 조회 오류:", reportsError);
-      return reply({ error: "신고 목록 조회에 실패했습니다." }, 503);
-    }
-
-    if (!reports?.length) return reply({ reports: [] });
-
-    const deckIds = Array.from(new Set(reports.map((item) => item.deck_id)));
-
-    const { data: decks, error: decksError } = await admin
-      .from("decks")
-      .select("id,title,is_published")
-      .in("id", deckIds);
-
-    if (decksError) {
-      console.error("신고 덱 정보 조회 오류:", decksError);
-      return reply({ error: "신고 덱 정보 조회에 실패했습니다." }, 503);
-    }
-
-    // 기존 '공개 중지' API는 업로드 ID를 사용합니다.
-    const { data: uploads, error: uploadsError } = await admin
-      .from("deck_uploads")
-      .select("id,published_deck_id")
-      .in("published_deck_id", deckIds);
-
-    if (uploadsError) {
-      console.error("신고 업로드 정보 조회 오류:", uploadsError);
-      return reply({ error: "신고 업로드 정보 조회에 실패했습니다." }, 503);
-    }
-
-    const deckById = new Map((decks ?? []).map((deck) => [deck.id, deck]));
-    const uploadByDeckId = new Map(
-      (uploads ?? [])
-        .filter((upload) => Boolean(upload.published_deck_id))
-        .map((upload) => [upload.published_deck_id, upload.id])
-    );
-
-    return reply({
-      reports: reports.map((report) => {
-        const deck = deckById.get(report.deck_id);
-        return {
-          ...report,
-          deck_title: deck?.title ?? "삭제되었거나 찾을 수 없는 덱",
-          is_published: deck?.is_published ?? null,
-          upload_id: uploadByDeckId.get(report.deck_id) ?? null,
-        };
-      }),
-    });
-  } catch (error) {
-    console.error("신고 관리 조회 서버 오류:", error);
-    return reply({ error: "서버에서 신고 목록을 불러오지 못했습니다." }, 503);
+      .order("id", { ascending: false })
+      .range(start, start + limit - 1)
+    if (result.error?.code === "PGRST103" && page > 1) return fail("마지막 페이지가 바뀌었어요.", 416)
+    if (result.error || result.count === null || !result.data) return unavailable()
+    const rows = result.data as unknown as Row[]
+    const reports = queue === "deck" ? await addDetails(admin, rows) : rows
+    if (legacy) return reply({ reports })
+    const [deck, community] = await Promise.all([pendingCount(admin, "deck"), pendingCount(admin, "community")])
+    return reply({ reports, queue, total: result.count, page, limit, pending: { deck, community } })
+  } catch {
+    return unavailable()
   }
 }
 
-// 신고 처리 상태만 변경합니다. 이 API는 덱 공개 상태를 직접 변경하지 않습니다.
+async function input(request: Request): Promise<Record<string, unknown> | null> {
+  if (!request.body || Number(request.headers.get("content-length")) > 2048) return null
+  const reader = request.body.getReader()
+  const bytes = new Uint8Array(2048)
+  let length = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value.length + length > bytes.length) {
+        await reader.cancel().catch(() => undefined)
+        return null
+      }
+      bytes.set(value, length)
+      length += value.length
+    }
+    const obj = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)))
+    return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : null
+  } catch {
+    return null
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export async function POST(request: Request) {
   try {
-    const check = await verifyAdmin(request);
-    if (check.error) return check.error;
-
-    if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
-      return reply({ error: "JSON 요청만 허용됩니다." }, 415);
+    const admin = await authorize(request)
+    if (admin instanceof Response) return admin
+    if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+      return fail("JSON 요청만 가능해요.", 415)
     }
-
-    const raw = await request.text();
-    if (Buffer.byteLength(raw, "utf8") > 2048) {
-      return reply({ error: "요청 크기가 너무 큽니다." }, 413);
-    }
-
-    let body: unknown;
-    try {
-      body = JSON.parse(raw);
-    } catch {
-      return reply({ error: "잘못된 요청 형식입니다." }, 400);
-    }
-
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return reply({ error: "입력 정보를 확인해 주세요." }, 400);
-    }
-
-    const input = body as Record<string, unknown>;
-    const reportId = input.reportId;
-    const status = input.status;
+    const data = await input(request)
     if (
-      typeof reportId !== "string" ||
-      !UUID_PATTERN.test(reportId) ||
-      typeof status !== "string" ||
-      !ALLOWED_STATUSES.has(status)
+      !data ||
+      Object.keys(data).some((k) => !["queue", "reportId", "status", "previous", "updatedAt"].includes(k))
     ) {
-      return reply({ error: "신고 ID 또는 처리 상태가 올바르지 않습니다." }, 400);
+      return fail("신고 요청을 확인해 주세요.", 400)
     }
-
-    const { data: updated, error: updateError } = await check.admin
-      .from("deck_reports")
-      .update({ status })
-      .eq("id", reportId)
-      .select("id,status")
-      .maybeSingle();
-
-    if (updateError) {
-      console.error("신고 처리 상태 변경 오류:", updateError);
-      return reply({ error: "신고 처리 상태 변경에 실패했습니다." }, 503);
+    const { queue = "deck", reportId, status, previous, updatedAt } = data
+    if (
+      (queue !== "community" && queue !== "deck") ||
+      typeof reportId !== "string" ||
+      !uuid.test(reportId) ||
+      typeof status !== "string" ||
+      !statuses.has(status) ||
+      (previous !== undefined && (typeof previous !== "string" || !statuses.has(previous))) ||
+      (queue === "community" &&
+        (typeof previous !== "string" ||
+          typeof updatedAt !== "string" ||
+          !/^\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)$/.test(updatedAt) ||
+          !Number.isFinite(Date.parse(updatedAt))))
+    ) {
+      return fail("처리 상태와 신고 번호를 확인해 주세요.", 400)
     }
-    if (!updated) return reply({ error: "신고 내역을 찾지 못했습니다." }, 404);
-
-    return reply({ success: true, report: updated });
-  } catch (error) {
-    console.error("신고 처리 서버 오류:", error);
-    return reply({ error: "신고 처리 중 서버 오류가 발생했습니다." }, 503);
+    let change = admin.from(table(queue)).update({ status }).eq("id", reportId)
+    if (typeof previous === "string") change = change.eq("status", previous)
+    if (queue === "community" && typeof updatedAt === "string") change = change.eq("updated_at", updatedAt)
+    const { data: row, error } = await change.select("id,status").maybeSingle()
+    if (error?.code === "23505") return fail("같은 대상에 처리 중인 신고가 있어요.", 409)
+    if (error) return fail("신고 상태를 저장하지 못했어요.")
+    if (!row) return fail("다른 화면에서 변경되었거나 사라진 신고예요. 새로고침해 주세요.", 409)
+    return reply({ success: true, report: row })
+  } catch {
+    return fail("신고 상태를 저장하지 못했어요.")
   }
 }
