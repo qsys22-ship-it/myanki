@@ -1,6 +1,7 @@
 "use client"
 
 import Link from "next/link"
+import { ReportButton } from "./ReportDeckButton"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createClient, type Session } from "@supabase/supabase-js"
 
@@ -340,6 +341,9 @@ function Thread({ deckId, account, onAccount }: {
                     <time dateTime={item.createdAt} className="text-xs text-gray-500">{dateLabel(item.createdAt)}</time>
                     {item.editedAt && <span className="text-xs text-gray-500" title={dateLabel(item.editedAt)}>수정됨</span>}
                   </div>
+                  {!mine && !choosing && (
+                    <ReportButton source="deck_comment" id={item.id} nickname={item.nickname} viewer={account} />
+                  )}
                   {mine && !edit && !confirm && (
                     <div className="flex items-center text-xs font-medium text-gray-600">
                       <button type="button" disabled={busy || choosing}
