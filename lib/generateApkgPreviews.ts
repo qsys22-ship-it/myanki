@@ -5,27 +5,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 // Railway의 Node 런타임은 Zstandard를 지원하지만 프로젝트의 @types/node가 구버전일 수 있습니다.
 // @ts-ignore -- 런타임 API는 Node 22.15+에서 제공되며, 타입 정의만 오래된 경우를 위한 호환 처리.
-import { inflateRawSync, zstdDecompressSync } from "node:zlib";
+import { crc32, inflateRawSync, zstdDecompressSync } from "node:zlib";
 // Node 22.5+의 내장 SQLite입니다. 현재 프로젝트의 @types/node에는 선언이 없을 수 있습니다.
 // @ts-ignore -- 실제 Railway Node 런타임에서 지원하는 내장 모듈입니다.
 import { DatabaseSync } from "node:sqlite";
 
-// 자동 미리보기는 카드 텍스트를 요약한 이미지입니다.
-// Anki의 HTML 템플릿/미디어/클로즈 서식을 100% 재현하지 않습니다.
-// 이 파일은 생성 도구일 뿐이며, 다음 단계에서 업로드 API에 연결합니다.
-
+// lib/generateApkgPreviews.ts · MyAnki 153-3
+// validateApkg가 통과시킨 원본 Buffer만 받습니다. 이 함수는 업로드 검사를 대신하지 않습니다.
+// API에서 analyzeApkg(bytes)를 한 번 호출하면 153-2 저장값과 미리보기를 함께 얻습니다.
+const MAX_APKG_BYTES = 50 * 1024 * 1024;
 const MAX_DB_BYTES = 80 * 1024 * 1024;
+const MAX_MEDIA_MAP_BYTES = 8 * 1024 * 1024;
+const MAX_ENTRIES = 10000;
 const MAX_PREVIEWS = 5;
 const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "ascii");
-
-type ZipEntry = {
-  name: string;
-  method: number;
-  flags: number;
-  compressedSize: number;
-  uncompressedSize: number;
-  localOffset: number;
-};
+const numberName = /^(0|[1-9]\d*)$/;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 export type GeneratedDeckPreview = {
   displayOrder: number;
@@ -34,99 +29,173 @@ export type GeneratedDeckPreview = {
   data: Buffer;
 };
 
-function findCollectionEntry(bytes: Buffer): ZipEntry | null {
-  if (bytes.length < 22) return null;
+export type ApkgDetails = {
+  apkg_card_count: number | null;
+  apkg_size_bytes: number | null;
+  apkg_has_images: boolean | null;
+  apkg_has_audio: boolean | null;
+};
 
+export type ApkgAnalysis = {
+  details: ApkgDetails;
+  previews: GeneratedDeckPreview[];
+};
+
+type Entry = {
+  payload: Buffer;
+  method: number;
+  size: number;
+  crc: number;
+};
+
+// ZIP의 중앙 디렉터리에서 필요한 위치만 찾습니다. 번호가 붙은 첨부 파일은 풀지 않습니다.
+function indexPackage(bytes: Buffer) {
+  if (bytes.length < 22 || bytes.length > MAX_APKG_BYTES) return null;
   const first = Math.max(0, bytes.length - 22 - 65535);
-  let end = -1;
-  for (let i = bytes.length - 22; i >= first; i--) {
-    if (
-      bytes.readUInt32LE(i) === 0x06054b50 &&
-      i + 22 + bytes.readUInt16LE(i + 20) === bytes.length
-    ) {
-      end = i;
-      break;
-    }
-  }
-  if (end < 0) return null;
-
+  let end = bytes.length - 22;
+  while (end >= first && !(bytes.readUInt32LE(end) === 0x06054b50 &&
+    end + 22 + bytes.readUInt16LE(end + 20) === bytes.length)) end--;
+  if (end < first || bytes.readUInt32LE(end + 4) !== 0) return null;
   const count = bytes.readUInt16LE(end + 10);
-  const dirSize = bytes.readUInt32LE(end + 12);
-  const dirOffset = bytes.readUInt32LE(end + 16);
-  if (
-    count === 0 || count > 10000 || count === 0xffff ||
-    dirSize === 0xffffffff || dirOffset === 0xffffffff ||
-    dirOffset + dirSize > end
-  ) return null;
+  const directory = bytes.readUInt32LE(end + 16);
+  if (!count || count > MAX_ENTRIES || bytes.readUInt16LE(end + 8) !== count ||
+      directory + bytes.readUInt32LE(end + 12) !== end) return null;
 
-  const candidates = new Map<string, ZipEntry>();
-  let offset = dirOffset;
+  const entries = new Map<string, Entry>();
+  let offset = directory;
+  let files = 0;
   for (let i = 0; i < count; i++) {
-    if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50) {
-      return null;
-    }
-    const nameLength = bytes.readUInt16LE(offset + 28);
-    const extraLength = bytes.readUInt16LE(offset + 30);
-    const commentLength = bytes.readUInt16LE(offset + 32);
-    const next = offset + 46 + nameLength + extraLength + commentLength;
-    if (next > end) return null;
-
-    const name = bytes.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
-    if (
-      name === "collection.anki21b" ||
-      name === "collection.anki21" ||
-      name === "collection.anki2"
-    ) {
-      candidates.set(name, {
-        name,
-        flags: bytes.readUInt16LE(offset + 8),
-        method: bytes.readUInt16LE(offset + 10),
-        compressedSize: bytes.readUInt32LE(offset + 20),
-        uncompressedSize: bytes.readUInt32LE(offset + 24),
-        localOffset: bytes.readUInt32LE(offset + 42),
-      });
-    }
+    if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50) return null;
+    const flags = bytes.readUInt16LE(offset + 8);
+    const method = bytes.readUInt16LE(offset + 10);
+    const packed = bytes.readUInt32LE(offset + 20);
+    const size = bytes.readUInt32LE(offset + 24);
+    const nameEnd = offset + 46 + bytes.readUInt16LE(offset + 28);
+    const next = nameEnd + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32);
+    const local = bytes.readUInt32LE(offset + 42);
+    if (next > end || (flags & 1) || (method !== 0 && method !== 8) ||
+        local + 30 > directory || bytes.readUInt32LE(local) !== 0x04034b50 ||
+        bytes.readUInt16LE(local + 6) !== flags || bytes.readUInt16LE(local + 8) !== method) return null;
+    const localEnd = local + 30 + bytes.readUInt16LE(local + 26);
+    const start = localEnd + bytes.readUInt16LE(local + 28);
+    const rawName = bytes.subarray(offset + 46, nameEnd);
+    if (start + packed > directory || !rawName.equals(bytes.subarray(local + 30, localEnd))) return null;
+    const name = utf8.decode(rawName);
+    if (!name || entries.has(name)) return null;
+    if (numberName.test(name)) files++;
+    entries.set(name, {
+      payload: bytes.subarray(start, start + packed), method, size, crc: bytes.readUInt32LE(offset + 16),
+    });
     offset = next;
   }
-
-  // 현대 Anki 패키지의 collection.anki2는 안내용 더미일 수 있으므로
-  // 실제 데이터가 들어 있는 21b/21을 먼저 선택합니다.
-  return candidates.get("collection.anki21b") ??
-    candidates.get("collection.anki21") ??
-    candidates.get("collection.anki2") ?? null;
+  if (offset !== end) return null;
+  // 신형 파일에 동봉되는 collection.anki2는 호환성 안내용일 수 있습니다.
+  const name = ["collection.anki21b", "collection.anki21", "collection.anki2"]
+    .find(key => entries.has(key));
+  if (!name) return null;
+  return { entries, files, collection: entries.get(name)!, modern: name === "collection.anki21b" };
 }
 
-function readCollection(bytes: Buffer, entry: ZipEntry): Buffer | null {
-  const { compressedSize, uncompressedSize, localOffset, flags, method } = entry;
-  if (
-    (flags & 1) !== 0 || (method !== 0 && method !== 8) ||
-    compressedSize > MAX_DB_BYTES || uncompressedSize > MAX_DB_BYTES ||
-    localOffset + 30 > bytes.length ||
-    bytes.readUInt32LE(localOffset) !== 0x04034b50
-  ) return null;
+type PackageIndex = NonNullable<ReturnType<typeof indexPackage>>;
 
-  const localNameLength = bytes.readUInt16LE(localOffset + 26);
-  const localExtraLength = bytes.readUInt16LE(localOffset + 28);
-  const dataStart = localOffset + 30 + localNameLength + localExtraLength;
-  if (dataStart + compressedSize > bytes.length) return null;
+function unpack(entry: Entry, limit: number, modern: boolean): Buffer {
+  if (entry.size > limit) throw new Error("항목 크기 초과");
+  const bytes = entry.method === 0
+    ? entry.payload
+    : inflateRawSync(entry.payload, { maxOutputLength: Math.max(1, entry.size) });
+  if (bytes.length !== entry.size || crc32(bytes) !== entry.crc) throw new Error("항목 손상");
+  return modern ? zstdDecompressSync(bytes, { maxOutputLength: limit }) : bytes;
+}
 
-  const localName = bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength).toString("utf8");
-  if (localName !== entry.name || bytes.readUInt16LE(localOffset + 8) !== method) return null;
+// 최신 APKG의 media는 압축된 MediaEntries입니다. 필요한 파일명만 읽습니다.
+// 크기와 인덱스는 uint32 범위에서 확인하고 낯선 필드는 길이에 따라 건너뜁니다.
+class MediaReader {
+  private pos = 0;
+  constructor(private readonly bytes: Buffer) {}
 
-  let database = method === 0
-    ? Buffer.from(bytes.subarray(dataStart, dataStart + compressedSize))
-    : inflateRawSync(bytes.subarray(dataStart, dataStart + compressedSize), {
-        maxOutputLength: MAX_DB_BYTES + 1,
-      });
-  if (database.length !== uncompressedSize) return null;
+  get more() { return this.pos < this.bytes.length; }
 
-  // 최신 .anki21b는 ZIP 안에서 한 번 더 Zstandard로 압축돼 있습니다.
-  if (entry.name === "collection.anki21b") {
-    database = zstdDecompressSync(database, { maxOutputLength: MAX_DB_BYTES + 1 });
+  uint(): number {
+    let n = 0;
+    for (let shift = 0; shift <= 28 && this.more; shift += 7) {
+      const byte = this.bytes[this.pos++];
+      if (shift === 28 && byte > 15) break;
+      n += (byte & 127) * 2 ** shift;
+      if (byte < 128) return n;
+    }
+    throw new Error("미디어 목록 번호 오류");
   }
-  if (database.length > MAX_DB_BYTES ||
-      !database.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) return null;
-  return database;
+
+  block(length = this.uint()): Buffer {
+    const start = this.pos;
+    this.pos += length;
+    if (this.pos > this.bytes.length) throw new Error("미디어 목록 길이 오류");
+    return this.bytes.subarray(start, this.pos);
+  }
+
+  skip(tag: number) {
+    if (tag < 8) throw new Error("미디어 필드 오류");
+    switch (tag & 7) {
+      case 0: this.uint(); break;
+      case 1: this.block(8); break;
+      case 2: this.block(); break;
+      case 5: this.block(4); break;
+      default: throw new Error("지원하지 않는 미디어 필드");
+    }
+  }
+}
+
+function modernNames(bytes: Buffer): [string, string][] {
+  const list = new MediaReader(bytes);
+  const result: [string, string][] = [];
+  let fields = 0;
+  while (list.more) {
+    if (++fields > MAX_ENTRIES * 8) throw new Error("미디어 목록 한도 초과");
+    const tag = list.uint();
+    if (tag !== 10) { list.skip(tag); continue; }
+    if (result.length >= MAX_ENTRIES) throw new Error("미디어 수 초과");
+    const item = new MediaReader(list.block());
+    let name = "";
+    let index = result.length;
+    while (item.more) {
+      if (++fields > MAX_ENTRIES * 8) throw new Error("미디어 목록 한도 초과");
+      const key = item.uint();
+      if (key === 10) name = utf8.decode(item.block());
+      else if (key === 255 * 8) index = item.uint();
+      else item.skip(key);
+    }
+    result.push([String(index), name]);
+  }
+  return result;
+}
+
+function legacyNames(bytes: Buffer): [string, unknown][] {
+  const map: unknown = JSON.parse(utf8.decode(bytes));
+  if (!map || typeof map !== "object" || Array.isArray(map)) throw new Error("미디어 목록 오류");
+  return Object.entries(map);
+}
+
+// 파일명과 ZIP 안의 실제 항목이 대응할 때만 판단합니다.
+// 외부 URL과 기기의 TTS는 첨부 파일이 아닙니다. 오디오 재생이나 음성 인식은 하지 않습니다.
+function inspectMedia(pack: PackageIndex, details: ApkgDetails) {
+  const index = pack.entries.get("media");
+  if (!index) return;
+  const bytes = unpack(index, MAX_MEDIA_MAP_BYTES, pack.modern);
+  const names = pack.modern ? modernNames(bytes) : legacyNames(bytes);
+  if (names.length !== pack.files) return;
+  const seen = new Set<string>();
+  let image = false, audio = false, unknown = false;
+  for (const [key, name] of names) {
+    const file = pack.entries.get(key);
+    if (!numberName.test(key) || !file?.size || !file.payload.length || seen.has(key) ||
+        typeof name !== "string" || !name.trim() || name.length > 1024 || name.includes("\0")) return;
+    seen.add(key);
+    if (/\.(?:png|apng|jpe?g|jfif|gif|webp|avif|bmp|tiff?|svgz?|heic|heif|ico)$/i.test(name)) image = true;
+    else if (/\.(?:mp3|m4a|wav|wave|ogg|oga|opus|aac|flac|aiff?|wma|amr|caf|weba|midi?)$/i.test(name)) audio = true;
+    else if (!/\.(?:otf|ttf|woff2?|eot|ttc|css|txt|json|mp4|webm|mkv|avi|mov|m4v|ogv)$/i.test(name)) unknown = true;
+  }
+  details.apkg_has_images = image || (unknown ? null : false);
+  details.apkg_has_audio = audio || (unknown ? null : false);
 }
 
 function decodeEntity(entity: string): string {
@@ -220,59 +289,91 @@ ${renderLines(back, 463, 3)}
   return Buffer.from(svg, "utf8");
 }
 
-/**
- * 검증된 APKG에서 최대 5개의 앞면/뒷면 '텍스트 요약 SVG'를 만듭니다.
- * 실패하면 빈 배열을 반환합니다. 미리보기 실패로 덱 공개를 막지 않습니다.
- * untrusted HTML을 SVG에 직접 삽입하지 않고 모든 텍스트를 escape합니다.
- */
-export function generateApkgPreviews(apkg: Buffer): GeneratedDeckPreview[] {
+function readPreviews(database: DatabaseSync): GeneratedDeckPreview[] {
+  // 긴 텍스트를 통째로 메모리에 가져오지 않고 기존처럼 앞쪽 노트 30개에서 샘플을 고릅니다.
+  const rows = database.prepare(
+    "SELECT substr(n.flds, 1, 16384) AS fields FROM main.notes n " +
+    "WHERE EXISTS (SELECT 1 FROM main.cards c WHERE c.nid = n.id) ORDER BY n.id LIMIT 30"
+  ).all() as { fields: unknown }[];
+
+  const previews: GeneratedDeckPreview[] = [];
+  for (const row of rows) {
+    if (previews.length >= MAX_PREVIEWS) break;
+    if (typeof row.fields !== "string") continue;
+    const fields = row.fields.split("\x1f");
+    const first = fields[0] ?? "";
+    let front = plainText(first);
+    let back = plainText(fields[1] ?? "");
+    // Cloze 노트는 추가 설명 필드가 비어 있어도 앞면/뒷면이 있습니다.
+    if (!back && /\{\{c\d+::/i.test(first)) {
+      front = plainText(first.replace(/\{\{c\d+::[^}]+\}\}/gi, "[…]") );
+      back = plainText(first);
+    }
+    if (!front || !back) continue;
+    const order = previews.length + 1;
+    previews.push({
+      displayOrder: order,
+      fileName: `preview-${order}.svg`,
+      contentType: "image/svg+xml",
+      data: createSvg(front, back, order),
+    });
+  }
+  return previews;
+}
+
+// 미리보기와 카드 수를 같은 읽기 전용 DB에서 확인합니다.
+// SQLite 조회와 미디어 목록 읽기는 독립적으로 처리합니다. 실패한 값만 미확인으로 둡니다.
+export function analyzeApkg(apkg: Buffer): ApkgAnalysis {
+  const details: ApkgDetails = {
+    apkg_size_bytes: apkg.length > 0 ? apkg.length : null,
+    apkg_card_count: null,
+    apkg_has_images: null,
+    apkg_has_audio: null,
+  };
+  const result: ApkgAnalysis = { details, previews: [] };
   let directory: string | undefined;
   let database: DatabaseSync | undefined;
   try {
-    const entry = findCollectionEntry(apkg);
-    if (!entry) return [];
-    const databaseBytes = readCollection(apkg, entry);
-    if (!databaseBytes) return [];
+    const pack = indexPackage(apkg);
+    if (!pack) return result;
+    try {
+      inspectMedia(pack, details);
+    } catch {
+      // 읽을 수 없는 목록은 '없음'으로 기록하지 않습니다.
+    }
 
+    const content = unpack(pack.collection, MAX_DB_BYTES, pack.modern);
+    if (!content.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) return result;
     directory = mkdtempSync(join(tmpdir(), "myanki-preview-"));
     const filePath = join(directory, "collection.sqlite");
-    writeFileSync(filePath, databaseBytes, { mode: 0o600, flag: "wx" });
+    writeFileSync(filePath, content, { mode: 0o600, flag: "wx" });
     database = new DatabaseSync(filePath, { readOnly: true, allowExtension: false });
+    database.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=FILE;");
 
-    const rows = database.prepare(
-      "SELECT n.flds AS fields FROM notes n WHERE EXISTS (SELECT 1 FROM cards c WHERE c.nid = n.id) ORDER BY n.id LIMIT 30"
-    ).all() as { fields: unknown }[];
-
-    const previews: GeneratedDeckPreview[] = [];
-    for (const row of rows) {
-      if (previews.length >= MAX_PREVIEWS) break;
-      if (typeof row.fields !== "string") continue;
-      const fields = row.fields.split("\x1f");
-      const first = fields[0] ?? "";
-      let front = plainText(first);
-      let back = plainText(fields[1] ?? "");
-      // Cloze 노트는 추가 설명 필드가 비어 있어도 앞면/뒷면이 있습니다.
-      if (!back && /\{\{c\d+::/i.test(first)) {
-        front = plainText(first.replace(/\{\{c\d+::[^}]+\}\}/gi, "[…]") );
-        back = plainText(first);
-      }
-      if (!front || !back) continue;
-      const order = previews.length + 1;
-      previews.push({
-        displayOrder: order,
-        fileName: `preview-${order}.svg`,
-        contentType: "image/svg+xml",
-        data: createSvg(front, back, order),
-      });
+    // 실제 테이블만 읽습니다. 첨부 DB 안에 정의된 뷰나 가상 테이블은 실행하지 않습니다.
+    const tables = database.prepare(
+      "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name IN ('cards','notes')"
+    ).all() as { name: string }[];
+    if (!tables.some(t => t.name === "cards")) return result;
+    const row = database.prepare("SELECT count(*) AS total FROM main.cards").get();
+    const n = row?.total;
+    if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 2147483647) {
+      details.apkg_card_count = n;
     }
-    return previews;
-  } catch (error) {
-    console.warn("APKG 미리보기 생성을 생략합니다:", error instanceof Error ? error.message : "unknown");
-    return [];
+    if (tables.some(t => t.name === "notes")) result.previews = readPreviews(database);
+  } catch {
+    console.warn("APKG에서 일부 카드 정보 또는 미리보기를 가져오지 못했습니다.");
   } finally {
-    try { database?.close(); } catch { /* 정리 실패 무시 */ }
+    try { database?.close(); } catch { /* 임시 파일 정리는 계속합니다. */ }
     if (directory) {
-      try { rmSync(directory, { recursive: true, force: true }); } catch { /* 정리 실패 무시 */ }
+      try { rmSync(directory, { recursive: true, force: true }); }
+      catch { console.warn("APKG 임시 파일을 정리하지 못했습니다."); }
     }
   }
+  return result;
+}
+
+// 기존 업로드 완료 API와 파일 교체 API의 반환 형식을 그대로 유지합니다.
+export function generateApkgPreviews(apkg: Buffer): GeneratedDeckPreview[] {
+  return analyzeApkg(apkg).previews;
 }
