@@ -6,7 +6,7 @@ import ReportDeckButton from "./ReportDeckButton";
 import DeckLikeButton from "./DeckLikeButton";
 import DeckComments from "./DeckComments";
 
-// app/decks/[id]/page.tsx · MyAnki 153-1
+// app/decks/[id]/page.tsx · MyAnki 153-6
 export const instant = false
 type Deck = {
   id: number | string
@@ -17,6 +17,12 @@ type Deck = {
   uploader_id?: string | null
   created_at?: string | null
   download_count?: number | string | null
+  apkg_card_count?: number | string | null
+  apkg_size_bytes?: number | string | null
+  apkg_has_images?: boolean | null
+  apkg_has_audio?: boolean | null
+  apkg_updated_at?: string | null
+  deck_difficulty?: string | null
 }
 type PreviewImage = {
   id: string
@@ -37,10 +43,10 @@ const dateFormat = new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 
-function registeredDate(value: Deck['created_at']) {
-  if (!value) return '—'
+function displayDate(value: string | null | undefined) {
+  if (typeof value !== 'string' || !value.trim()) return null
   const time = Date.parse(value)
-  return Number.isFinite(time) ? dateFormat.format(time) : '—'
+  return Number.isFinite(time) ? dateFormat.format(time) : null
 }
 
 function downloadCount(value: Deck['download_count']) {
@@ -75,15 +81,19 @@ async function getPublicDeck(id: string): Promise<Deck | null> {
   if (!uuidPattern.test(id)) return null
   const url = new URL(`${supabaseUrl}/rest/v1/decks`)
   const fields = 'id,title,description,category,file_url'
-  url.searchParams.set('select', fields + ',uploader_id,created_at,download_count')
+  const authorFields = fields + ',uploader_id,created_at,download_count'
+  const detailFields = authorFields + ',apkg_card_count,apkg_size_bytes,apkg_has_images,apkg_has_audio,apkg_updated_at,deck_difficulty'
+  url.searchParams.set('select', detailFields)
   url.searchParams.set('id', `eq.${id}`)
   url.searchParams.set('is_published', 'eq.true')
   url.searchParams.set('limit', '1')
   const read = () => fetch(url.toString(), { headers: { apikey: supabaseKey }, cache: 'no-store' })
   let response = await read()
-  // 추가 항목을 조회할 수 없는 환경에서도 기존 공개 덱과 다운로드를 유지합니다.
-  if (response.status === 400 || response.status === 403) {
-    url.searchParams.set('select', fields)
+  // 일부 열을 읽을 수 없으면 153-1에서 쓰던 항목부터 다시 요청합니다.
+  // 모든 요청에 같은 덱 ID와 공개 조건을 유지합니다.
+  for (const fallback of [authorFields, fields]) {
+    if (response.status !== 400 && response.status !== 403) break
+    url.searchParams.set('select', fallback)
     response = await read()
   }
   if (!response.ok) throw new Error('덱 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.')
@@ -329,6 +339,112 @@ function DeckShare({ id }: { id: string }) {
   )
 }
 
+// 153-2에서 NULL은 아직 모르는 값입니다. 실제 카드가 0장인 경우와 구분합니다.
+function wholeNumber(raw: number | string | null | undefined) {
+  const n = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+function fileSize(bytes: number) {
+  const units = ['B', 'KB', 'MB', 'GB']
+  let amount = bytes
+  let unit = 0
+  while (amount >= 1024 && unit < units.length - 1) {
+    amount /= 1024
+    unit++
+  }
+  return amount.toLocaleString('ko-KR', { maximumFractionDigits: unit >= 2 ? 2 : 1 }) + ' ' + units[unit]
+}
+
+function DeckSummary({ deck, creator }: { deck: Deck; creator: string | null }) {
+  const cards = wholeNumber(deck.apkg_card_count)
+  const bytes = wholeNumber(deck.apkg_size_bytes)
+  const updated = displayDate(deck.apkg_updated_at)
+  const difficulty = typeof deck.deck_difficulty === 'string' ? deck.deck_difficulty.trim() : ''
+  const images = deck.apkg_has_images === true
+  const audio = deck.apkg_has_audio === true
+  const stats: { label: string; value: string; title?: string }[] = []
+  if (cards !== null) stats.push({ label: '카드 수', value: cards.toLocaleString('ko-KR') + '장' })
+  if (bytes !== null && bytes > 0) {
+    stats.push({ label: '파일 용량', value: fileSize(bytes), title: bytes.toLocaleString('ko-KR') + '바이트' })
+  }
+  if (difficulty) stats.push({ label: '난이도', value: difficulty })
+  const downloads = downloadCount(deck.download_count)
+  // 분석 전 덱에서는 기존처럼 다운로드 수만 제작자 정보 옆에 표시합니다.
+  if (stats.length) stats.push({ label: '다운로드', value: downloads })
+  const columns = stats.length === 4 ? 'grid-cols-2 sm:grid-cols-4'
+    : stats.length === 3 ? 'grid-cols-3' : 'grid-cols-2'
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <span className="inline-block rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">
+          {deck.category || '기타'}
+        </span>
+        {(images || audio) && (
+          <ul aria-label="덱에 포함된 미디어" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium text-gray-600">
+            {images && (
+              <li className="inline-flex items-center gap-1.5">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m4 18 5-5 3 3 5-6 4 4" />
+                </svg>
+                이미지 포함
+              </li>
+            )}
+            {audio && (
+              <li className="inline-flex items-center gap-1.5">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14" />
+                </svg>
+                오디오 포함
+              </li>
+            )}
+          </ul>
+        )}
+      </div>
+      <h1 className="mt-3 text-2xl font-extrabold leading-tight text-gray-900 sm:text-3xl">{deck.title}</h1>
+      <dl className="mt-4 flex flex-wrap items-baseline gap-x-6 gap-y-2 text-sm">
+        <div className="flex min-w-0 items-baseline gap-2 max-sm:basis-full">
+          <dt className="shrink-0 text-gray-500 max-sm:w-24">제작자</dt>
+          <dd className="min-w-0 font-semibold text-gray-800"><bdi>{creator || '작성자 정보 없음'}</bdi></dd>
+        </div>
+        <div className="flex items-baseline gap-2">
+          <dt className="text-gray-500 max-sm:w-24">최초 등록일</dt>
+          <dd className="font-medium tabular-nums text-gray-800">{displayDate(deck.created_at) || '—'}</dd>
+        </div>
+        {updated && (
+          <div className="flex items-baseline gap-2" title="덱 파일을 마지막으로 교체한 날짜">
+            <dt className="text-gray-500 max-sm:w-24">최근 업데이트</dt>
+            <dd className="font-medium tabular-nums text-gray-800">{updated}</dd>
+          </div>
+        )}
+        {!stats.length && (
+          <div className="flex items-baseline gap-2">
+            <dt className="text-gray-500 max-sm:w-24">다운로드</dt>
+            <dd className="font-semibold tabular-nums text-blue-700">{downloads}</dd>
+          </div>
+        )}
+      </dl>
+      {stats.length > 0 && (
+        <dl aria-label="덱 상세정보" className={`mt-5 grid ${columns} gap-y-4 rounded-xl bg-slate-50 py-4 text-center`}>
+          {stats.map(item => (
+            <div key={item.label} className="min-w-0 px-1 sm:px-3">
+              <dt className="text-xs font-medium text-slate-600 sm:text-sm">{item.label}</dt>
+              <dd title={item.title} className={`mt-1 font-bold tabular-nums sm:text-lg ${stats.length === 3 && item.value.length >= 9 ? 'text-xs leading-5 tracking-tight sm:tracking-normal' : 'text-sm'} ${item.label === '다운로드' ? 'text-blue-700' : 'text-slate-900'}`}>
+                <bdi>{item.value}</bdi>
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </>
+  )
+}
+
 export default async function DeckDetailPage({ params }: PageProps) {
   const { id } = await params
   let deck: Deck | null = null
@@ -372,24 +488,7 @@ export default async function DeckDetailPage({ params }: PageProps) {
         ) : (
           <div className="space-y-6">
             <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm [overflow-wrap:anywhere] sm:p-8">
-              <span className="inline-block rounded-lg bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">
-                {deck.category || '기타'}
-              </span>
-              <h1 className="mt-3 text-2xl font-extrabold leading-tight text-gray-900 sm:text-3xl">{deck.title}</h1>
-              <dl className="mt-4 flex flex-wrap items-baseline gap-x-6 gap-y-2 text-sm">
-                <div className="flex min-w-0 items-baseline gap-2">
-                  <dt className="shrink-0 text-gray-500">제작자</dt>
-                  <dd className="min-w-0 font-semibold text-gray-800"><bdi>{creator || '작성자 정보 없음'}</bdi></dd>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <dt className="text-gray-500">최초 등록일</dt>
-                  <dd className="font-medium tabular-nums text-gray-800">{registeredDate(deck.created_at)}</dd>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <dt className="text-gray-500">다운로드</dt>
-                  <dd className="font-semibold tabular-nums text-blue-700">{downloadCount(deck.download_count)}</dd>
-                </div>
-              </dl>
+              <DeckSummary deck={deck} creator={creator} />
               <p className="mt-5 whitespace-pre-wrap text-sm leading-7 text-gray-600">{deck.description || '덱 설명은 아직 등록되지 않았어요.'}</p>
               <div className="mt-5 flex flex-wrap items-start justify-between gap-2 border-t border-gray-100 pt-4">
                 <DeckLikeButton deckId={String(deck.id)} />
