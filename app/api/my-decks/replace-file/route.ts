@@ -1,14 +1,16 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
 import { validateApkg } from "../../../../lib/validateApkg";
-import { generateApkgPreviews } from "../../../../lib/generateApkgPreviews";
+import { analyzeApkg } from "../../../../lib/generateApkgPreviews";
 
-// app/api/my-decks/replace-file/route.ts
+// app/api/my-decks/replace-file/route.ts · MyAnki 153-5
 // 공개 중인 본인 덱의 APKG만 교체합니다.
 // 새 파일을 전부 검사한 다음 기존 공개 경로에 덮어씁니다.
 // 업로더가 직접 등록한 PNG/JPG/WebP 미리보기는 보존하며,
 // 자동 생성 SVG 미리보기만 새 카드 내용으로 갱신합니다.
 
+// 같은 서버에서 하나의 덱에 교체 요청이 겹치지 않도록 합니다.
+const replacing = new Set<string>();
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MIN_FILE_BYTES = 22;
@@ -65,7 +67,13 @@ function isAutomaticPreview(path: string, userId: string, deckId: string) {
   return path.startsWith(`${userId}/${deckId}/`) && path.toLowerCase().endsWith(".svg");
 }
 
+function partialFailure(error: string) {
+  return reply({ success: false, fileReplaced: true, error }, 503);
+}
+
 export async function POST(request: Request) {
+  let lockedId: string | undefined;
+  let fileReplaced = false;
   try {
     if (process.env.ENABLE_DECK_UPLOADS !== "true") {
       return fail("현재 덱 파일 교체를 사용할 수 없습니다.", 503);
@@ -80,7 +88,7 @@ export async function POST(request: Request) {
       return fail("로그인 정보가 올바르지 않습니다.", 401);
     }
 
-    const uploadId = request.headers.get("x-upload-id")?.trim() ?? "";
+    const uploadId = request.headers.get("x-upload-id")?.trim().toLowerCase() ?? "";
     if (!UUID_PATTERN.test(uploadId)) {
       return fail("업로드 ID가 올바르지 않습니다.", 400);
     }
@@ -150,6 +158,12 @@ export async function POST(request: Request) {
       return fail("현재 다운로드 주소가 예상 경로와 다릅니다. 관리자 확인이 필요합니다.", 409);
     }
 
+    if (replacing.has(deckId)) {
+      return fail("이미 이 덱의 파일을 교체하고 있습니다. 잠시 후 다시 확인해 주세요.", 409);
+    }
+    replacing.add(deckId);
+    lockedId = deckId;
+
     const bytes = await readApkg(request);
     if (!bytes) {
       return fail("APKG 파일을 확인해 주세요. 최대 크기는 50MB입니다.", 413);
@@ -157,20 +171,25 @@ export async function POST(request: Request) {
 
     // 기존 자동 공개에 사용 중인 동일한 APKG 검증기를 재사용합니다.
     const validation = validateApkg(bytes, `${uploadId}.apkg`);
-    if (!validation.valid) {
+    if (validation.valid === false) {
       return fail(`새 파일 검사 실패: ${validation.reason}`, 422);
     }
 
-    // 검사 중 관리자가 공개를 중지했을 수 있으므로 다시 확인합니다.
+    // 새 파일에서 상세정보와 미리보기를 한 번만 추출합니다.
+    const { details, previews } = analyzeApkg(bytes);
+
+    // 검사 중 주소가 바뀌거나 공개가 중지된 경우 기존 파일을 덮어쓰지 않습니다.
     const { data: stillPublic, error: stateError } = await admin
       .from("decks")
       .select("id")
       .eq("id", deckId)
       .eq("uploader_id", userId)
       .eq("is_published", true)
+      .eq("file_url", deck.file_url)
       .maybeSingle();
-    if (stateError || !stillPublic) {
-      return fail("덱 공개 상태가 변경되었습니다. 다시 확인해 주세요.", 409);
+    if (stateError) return fail("덱 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.", 503);
+    if (!stillPublic) {
+      return fail("덱의 파일 버전 또는 공개 상태가 바뀌었습니다. 새로고침해 주세요.", 409);
     }
 
     // 기존 관리자 공개 중지 API가 삭제하는 파일 경로를 유지합니다.
@@ -186,40 +205,95 @@ export async function POST(request: Request) {
       return fail("파일 교체에 실패했습니다. 기존 파일 상태를 확인해 주세요.", 503);
     }
 
-    // 같은 경로의 파일은 브라우저/CDN 캐시 때문에 잠시 이전 버전으로 보일 수 있습니다.
-    // 새 다운로드 링크에 버전 쿼리를 붙여 새 파일을 가져오도록 합니다.
-    let cacheWarning = false;
-    const { data: updatedDeck, error: urlError } = await admin
-      .from("decks")
-      .update({ file_url: `${publicUrl}?v=${crypto.randomUUID()}` })
-      .eq("id", deckId)
-      .eq("uploader_id", userId)
-      .eq("is_published", true)
-      .select("id")
-      .maybeSingle();
+    fileReplaced = true;
 
-    if (urlError || !updatedDeck) {
-      console.error("덱 파일 교체: 다운로드 링크 갱신 실패", urlError);
-      cacheWarning = true;
-      // 관리자가 동시에 공개를 중지했다면 공개 파일이 남지 않도록 정리합니다.
-      const { data: nowVisible, error: checkError } = await admin
-        .from("decks")
-        .select("is_published")
+    // 153-2 트리거가 URL 변경 시 이전 분석값을 비우고 교체일을 기록합니다.
+    // 같은 요청의 재시도에는 같은 URL을 사용합니다. 다른 버전의 행은 수정하지 않습니다.
+    const nextUrl = `${publicUrl}?v=${crypto.randomUUID()}`;
+    const confirmCurrent = async () => {
+      const { data, error } = await admin.from("decks")
+        .select("is_published,file_url")
         .eq("id", deckId)
+        .eq("uploader_id", userId)
         .maybeSingle();
-      if (!checkError && nowVisible && !nowVisible.is_published) {
-        const { error: removeError } = await admin.storage.from(PUBLIC_BUCKET).remove([publicPath]);
-        if (removeError) console.error("비공개 덱 파일 정리 실패", removeError);
-        return fail("덱이 공개 중지되었습니다. 파일 교체를 확인해 주세요.", 409);
+      if (error || !data) return "unknown";
+      if (!data.is_published) {
+        if (data.file_url === deck.file_url || data.file_url === nextUrl) {
+          const { error: cleanup } = await admin.storage.from(PUBLIC_BUCKET).remove([publicPath]);
+          if (cleanup) console.error("비공개 덱 파일 정리 실패");
+        }
+        return "hidden";
       }
+      if (data.file_url === nextUrl) return "current";
+      return data.file_url === deck.file_url ? "previous" : "other";
+    };
+
+    let linked = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { data, error } = await admin.from("decks")
+        .update({ file_url: nextUrl })
+        .eq("id", deckId)
+        .eq("uploader_id", userId)
+        .eq("is_published", true)
+        .eq("file_url", deck.file_url)
+        .select("id")
+        .maybeSingle();
+      if (!error && data) {
+        linked = true;
+        break;
+      }
+      // 응답만 유실된 경우 실제 반영 여부를 확인합니다.
+      const state = await confirmCurrent();
+      if (state === "current") {
+        linked = true;
+        break;
+      }
+      if (state === "other" || state === "hidden") {
+        return fail("덱의 파일 버전 또는 공개 상태가 바뀌었습니다. 새로고침해 주세요.", 409);
+      }
+      if (error) console.warn("덱 파일 주소 갱신 확인 실패", error.code);
+    }
+    if (!linked) {
+      return partialFailure("파일은 교체됐지만 다운로드 주소와 상세정보를 갱신하지 못했습니다. 새로고침 후 확인해 주세요.");
     }
 
-    let previewWarning = false;
+    // 새 주소가 확정된 다음 별도 요청으로 저장합니다. 0, false, NULL을 구분합니다.
+    // 난이도, 최초 등록일, 집계값과 제작자가 입력한 정보는 건드리지 않습니다.
+    let detailsSaved = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { data, error } = await admin.from("decks")
+        .update({
+          apkg_card_count: details.apkg_card_count,
+          apkg_size_bytes: details.apkg_size_bytes ?? bytes.byteLength,
+          apkg_has_images: details.apkg_has_images,
+          apkg_has_audio: details.apkg_has_audio,
+        })
+        .eq("id", deckId)
+        .eq("uploader_id", userId)
+        .eq("is_published", true)
+        .eq("file_url", nextUrl)
+        .select("id")
+        .maybeSingle();
+      if (!error && data) {
+        detailsSaved = true;
+        break;
+      }
+      if (!error) break;
+      console.warn("덱 파일 상세정보 저장 실패", error.code);
+    }
+    if (!detailsSaved) {
+      const state = await confirmCurrent();
+      if (state === "other" || state === "hidden") {
+        return fail("덱의 파일 버전 또는 공개 상태가 바뀌었습니다. 새로고침해 주세요.", 409);
+      }
+      if (state !== "current") return partialFailure("파일은 교체됐지만 상세정보 저장 여부를 확인하지 못했습니다.");
+    }
+
+    let previewWarning = details.apkg_card_count === null;
     let previewCount = 0;
 
     // 수동 미리보기는 그대로 두고 자동 생성 SVG만 새 카드 내용으로 교체합니다.
     try {
-      const generated = generateApkgPreviews(bytes);
       const { data: currentRows, error: rowsError } = await admin
         .from("deck_preview_images")
         .select("storage_path,display_order")
@@ -232,7 +306,7 @@ export async function POST(request: Request) {
       );
       const generatedSlots = new Set<number>();
 
-      for (const preview of generated) {
+      for (const preview of previews) {
         const slot = preview.displayOrder;
         generatedSlots.add(slot);
         const previous = existing.get(slot);
@@ -256,16 +330,28 @@ export async function POST(request: Request) {
           continue;
         }
 
-        const { error: rowError } = await admin
-          .from("deck_preview_images")
-          .upsert(
-            { deck_id: deckId, display_order: slot, storage_path: newPath },
-            { onConflict: "deck_id,display_order" }
-          );
-        if (rowError) {
+        // 조회 이후 수동 이미지가 들어왔으면 해당 슬롯을 건드리지 않습니다.
+        // 빈 슬롯은 INSERT, 기존 슬롯은 조회했던 자동 파일 경로까지 일치할 때만 UPDATE합니다.
+        const row = previous
+          ? await admin.from("deck_preview_images")
+              .update({ storage_path: newPath })
+              .eq("deck_id", deckId)
+              .eq("display_order", slot)
+              .eq("storage_path", previous.storage_path)
+              .select("storage_path")
+              .maybeSingle()
+          : await admin.from("deck_preview_images")
+              .insert({ deck_id: deckId, display_order: slot, storage_path: newPath })
+              .select("storage_path")
+              .maybeSingle();
+        if (row.error || !row.data) {
           previewWarning = true;
-          console.warn("덱 파일 교체: 미리보기 DB 저장 실패", rowError);
-          await admin.storage.from(PREVIEW_BUCKET).remove([newPath]);
+          // 응답이 끊겨도 이미 DB에 연결된 파일은 지우지 않습니다.
+          const ref = await admin.from("deck_preview_images")
+            .select("storage_path").eq("storage_path", newPath).maybeSingle();
+          if (!ref.error && !ref.data) {
+            await admin.storage.from(PREVIEW_BUCKET).remove([newPath]);
+          }
           continue;
         }
 
@@ -283,17 +369,20 @@ export async function POST(request: Request) {
         if (generatedSlots.has(slot) || !isAutomaticPreview(previous.storage_path, userId, deckId)) {
           continue;
         }
-        const { error: deleteError } = await admin
+        const { data: removed, error: deleteError } = await admin
           .from("deck_preview_images")
           .delete()
           .eq("deck_id", deckId)
           .eq("display_order", slot)
-          .eq("storage_path", previous.storage_path);
+          .eq("storage_path", previous.storage_path)
+          .select("storage_path")
+          .maybeSingle();
         if (deleteError) {
           previewWarning = true;
           console.warn("오래된 자동 미리보기 DB 정리 실패", deleteError);
           continue;
         }
+        if (!removed) continue;
         const { error: removeError } = await admin.storage
           .from(PREVIEW_BUCKET)
           .remove([previous.storage_path]);
@@ -304,6 +393,10 @@ export async function POST(request: Request) {
       console.warn("덱 파일 교체: 자동 미리보기 갱신 실패", previewError);
     }
 
+    if (!detailsSaved) {
+      return partialFailure("파일은 교체됐지만 카드 수 등 상세정보 저장을 확인하지 못했습니다. 새로고침 후 확인해 주세요.");
+    }
+
     return reply({
       success: true,
       deckId,
@@ -311,15 +404,18 @@ export async function POST(request: Request) {
       fileReplaced: true,
       previewCount,
       previewWarning,
-      cacheWarning,
+      cacheWarning: false,
       format: validation.format,
       fileCount: validation.fileCount,
       message: previewWarning
         ? "덱 파일은 교체됐지만 일부 미리보기를 갱신하지 못했습니다."
-        : "덱 파일과 자동 미리보기가 갱신되었습니다.",
+        : "덱 파일과 상세정보, 자동 미리보기가 갱신되었습니다.",
     });
   } catch (error) {
     console.error("내 덱 파일 교체 API 오류", error);
+    if (fileReplaced) return partialFailure("파일은 교체됐지만 후속 처리를 확인하지 못했습니다. 새로고침해 주세요.");
     return fail("덱 파일 교체 중 서버 오류가 발생했습니다.", 503);
+  } finally {
+    if (lockedId) replacing.delete(lockedId);
   }
 }
