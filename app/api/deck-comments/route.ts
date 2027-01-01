@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
 
-// app/api/deck-comments/route.ts · 151-2
+// app/api/deck-comments/route.ts · 152-5
 // GET    ?deckId=...&page=1      최신 댓글부터 20개씩
 // POST   ?deckId=...             JSON { "body": "댓글 내용" }
 // PATCH  ?deckId=...&commentId=...  JSON { "body": "수정 내용" }
@@ -162,10 +162,23 @@ async function listComments(deckId: string, viewerId: string | null, page: numbe
 function writeResult(
   deckId: string,
   method: Method,
-  result: { data: { id: string }[] | null; error: { code: string } | null }
+  result: { data: { id: string }[] | null; error: { code: string; message?: string } | null }
 ) {
   if (result.error) {
     const code = result.error.code;
+    // 152-4에서 게시판과 덱 댓글에 함께 적용하는 작성 제한입니다.
+    if (method === "POST" && code === "PT429") {
+      switch (result.error.message) {
+        case "작성 간격 제한":
+          return fail("게시판과 덱을 통틀어 댓글은 10초에 한 번 등록할 수 있어요.", 429);
+        case "일일 작성 제한":
+          return fail("오늘 댓글 작성 한도(게시판·덱 합산 100개)에 도달했어요. 한국 시간 자정 이후에 다시 작성해 주세요.", 429);
+        case "동일 내용 반복 등록 제한":
+          return fail("직전에 쓴 댓글과 같은 내용을 연달아 등록할 수 없어요.", 429);
+        default:
+          return fail("댓글 작성이 제한됐어요. 잠시 후 다시 시도해 주세요.", 429);
+      }
+    }
     if (code === "23514") return fail("댓글은 1~500자로 입력해 주세요. 공백만 쓸 수는 없어요.", 400);
     if (code === "23503") return fail("공개된 덱을 찾을 수 없어요.", 404);
     if (code === "42501") return fail("이 덱에 댓글을 작성하거나 변경할 권한이 없어요.", 403);
