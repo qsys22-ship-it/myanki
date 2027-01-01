@@ -5,8 +5,9 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { Suspense, useEffect, useRef, useState } from "react"
 import { createClient, type Session } from "@supabase/supabase-js"
 import AuthNav from "../AuthNav"
+import { ReportButton } from "../decks/[id]/ReportDeckButton"
 
-// app/boards/page.tsx | MyAnki 149-3
+// app/boards/page.tsx | MyAnki 150-5
 // 목록, 검색, 상세 화면은 주소로 공유할 수 있습니다. 사용자 입력은 텍스트로만 표시합니다.
 const names = { free: "자유게시판", request: "자료 요청게시판" }
 type Board = keyof typeof names
@@ -494,6 +495,9 @@ function Comments({ board, viewer, postId }: { board: Board; viewer: Viewer; pos
               <li className="mb-reply" key={item.id}>
                 <div className="mb-line">
                   <Byline item={item} />
+                  {!item.isMine && !editing && <div className="mb-links">
+                    <ReportButton source="board_comment" id={item.id} nickname={item.nickname} viewer={viewer} />
+                  </div>}
                   {viewer && item.isMine && !editing && (
                     <div className="mb-links">
                       <button type="button" disabled={write.busy} onClick={() => {
@@ -548,6 +552,9 @@ function Detail({ board, viewer, postId, back }: { board: Board; viewer: Viewer;
           <h1>{post.title}</h1>
           <div className="mb-line mb-meta">
             <Byline item={post} />
+            {!post.isMine && <div className="mb-links">
+              <ReportButton source="board_post" id={post.id} nickname={post.nickname} viewer={viewer} />
+            </div>}
             {viewer && post.isMine && <div className="mb-links">
               <button type="button" disabled={write.busy} onClick={() => { write.clear(); setEditing(true) }}>수정</button>
               <button type="button" disabled={write.busy} onClick={remove}>삭제</button>
