@@ -239,7 +239,7 @@ function BoardDropdown() {
 
       {/* 버튼과 목록 사이의 여백도 마우스가 지나갈 수 있는 영역입니다. */}
       <div ref={panel} id="home-board-links" hidden={!open}
-        className="absolute right-0 top-full z-50 w-48 pt-2 sm:left-1/2 sm:right-auto sm:-translate-x-1/2">
+        className="absolute left-1/2 top-full z-50 w-48 -translate-x-1/2 pt-2">
         <div className="rounded-xl border border-gray-200 bg-white p-1.5 shadow-lg">
           <Link href="/boards?board=free" prefetch={false} className={itemClass} onClick={close}>
             <svg aria-hidden="true" className="shrink-0 text-blue-600" viewBox="0 0 24 24" width="18" height="18"
@@ -359,8 +359,7 @@ export default function Home() {
           </a>
           <nav aria-label="주요 메뉴" className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm font-medium">
             <div className="flex items-center gap-3 whitespace-nowrap sm:gap-4">
-              <a href="#decks" className="inline-flex min-h-11 items-center hover:text-blue-600 lg:min-h-10">덱 탐색</a>
-              <a href="#categories" className="inline-flex min-h-11 items-center hover:text-blue-600 lg:min-h-10">카테고리</a>
+              <a href="#categories" className="inline-flex min-h-11 items-center hover:text-blue-600 lg:min-h-10">덱 탐색</a>
               <BoardDropdown />
             </div>
             <a href="https://docs.ankiweb.net/" target="_blank" rel="noopener noreferrer" className="hover:text-blue-600">안키 가이드 ↗</a>
