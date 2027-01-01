@@ -1,9 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
-import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
-import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
 
 // app/api/boards/route.ts | MyAnki 152-2
 // 모든 요청에 board=free 또는 board=request를 지정합니다.
