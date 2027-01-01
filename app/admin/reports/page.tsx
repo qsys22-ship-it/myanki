@@ -1,303 +1,415 @@
-"use client";
+"use client"
 
-import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { createClient } from "@supabase/supabase-js";
+import Link from "next/link"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { createClient } from "@supabase/supabase-js"
 
-// app/admin/reports/page.tsx
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
-
-type Status = "pending" | "reviewing" | "resolved" | "dismissed";
-type Filter = "all" | Status;
-type Report = {
-  id: string;
-  deck_id: string;
-  deck_title: string;
-  is_published: boolean | null;
-  upload_id: string | null;
-  reason: string;
-  details: string;
-  status: Status;
-  created_at: string;
-};
-
-const reasonNames: Record<string, string> = {
+// app/admin/reports/page.tsx · 150-3
+const queues = { deck: "덱 신고", community: "게시글·댓글·닉네임" }
+const states = { pending: "접수 대기", reviewing: "확인 중", resolved: "처리 완료", dismissed: "기각" }
+const reasons: Record<string, string> = {
+  spam: "광고·도배",
+  abuse: "욕설·괴롭힘",
+  privacy: "개인정보 노출",
+  nickname: "부적절한 닉네임",
   copyright: "저작권 침해 의심",
   malware: "악성 파일 의심",
   inappropriate: "부적절한 콘텐츠",
   other: "기타",
-};
-const statusNames: Record<Status, string> = {
-  pending: "접수 대기",
-  reviewing: "확인 중",
-  resolved: "처리 완료",
-  dismissed: "기각",
-};
-const filters: { value: Filter; label: string }[] = [
-  { value: "pending", label: "접수 대기" },
-  { value: "reviewing", label: "확인 중" },
-  { value: "all", label: "전체" },
-  { value: "resolved", label: "처리 완료" },
-  { value: "dismissed", label: "기각" },
-];
+}
+const sourceNames = { deck: "덱", deck_comment: "덱 댓글", board_post: "게시글", board_comment: "게시판 댓글" }
+type Queue = keyof typeof queues
+type Status = keyof typeof states
+type Filter = Status | "all"
+type Report = {
+  id: string
+  status: Status
+  reason: string
+  details: string | null
+  created_at: string
+  deck_id?: string
+  deck_title?: string
+  upload_id?: string | null
+  is_published?: boolean | null
+  source_kind?: keyof typeof sourceNames
+  source_id?: string
+  nickname?: string | null
+  parent_id?: string
+  board?: "free" | "request" | null
+  updated_at?: string
+  title_snapshot?: string | null
+  body_snapshot?: string | null
+}
+type Result = {
+  reports: Report[]
+  page: number
+  total: number
+  limit: number
+  queue: Queue
+  pending: Record<Queue, number | null>
+}
+const labels: Record<Filter, string> = { ...states, all: "전체" }
+const pill = "rounded-lg border px-3 py-2 text-sm font-medium transition-colors disabled:opacity-50 "
+const quiet = pill + "border-gray-200 bg-white text-gray-700 hover:bg-blue-50"
+const primary = pill + "border-blue-600 bg-blue-600 text-white hover:bg-blue-700"
+const warning = pill + "border-red-200 bg-white text-red-700 hover:bg-red-50"
+const date = new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "medium", timeStyle: "short" })
+const create = () =>
+  createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
+    auth: { autoRefreshToken: false, detectSessionInUrl: false },
+  })
+let client: ReturnType<typeof create> | undefined
+function auth() {
+  client ??= create()
+  return client.auth
+}
 
-async function getAccessToken() {
-  const { data, error } = await supabase.auth.getSession();
-  if (error || !data.session?.access_token) {
-    throw new Error("관리자 계정으로 로그인해 주세요.");
-  }
-  return data.session.access_token;
+async function call(url: string, signal?: AbortSignal, payload?: Record<string, unknown>) {
+  const { data, error } = await auth().getSession()
+  if (error || !data.session) throw new Error("관리자 계정으로 로그인해 주세요.")
+  const res = await fetch(url, {
+    method: payload ? "POST" : "GET",
+    cache: "no-store",
+    signal,
+    mode: "same-origin",
+    headers: {
+      Authorization: "Bearer " + data.session.access_token,
+      ...(payload ? { "Content-Type": "application/json" } : {}),
+    },
+    body: payload ? JSON.stringify(payload) : undefined,
+  })
+  const result = await res.json()
+  if (res.status === 416 && !payload) return null
+  if (!res.ok || (payload && !result?.success)) throw new Error(result?.error || "요청을 처리할 수 없어요.")
+  return result
+}
+
+function Original({ report: r, community }: { report: Report; community: boolean }) {
+  if (!community)
+    return (
+      <>
+        <h2 className="mt-3 text-lg font-bold">{r.deck_title}</h2>
+        <p className="mt-2 text-sm text-gray-600">
+          {r.is_published === true ? "공개 중" : r.is_published === false ? "비공개" : "공개 상태 확인 필요"}
+        </p>
+        {r.is_published && r.deck_id && (
+          <Link
+            href={"/decks/" + r.deck_id}
+            prefetch={false}
+            className="text-sm font-semibold text-blue-700 underline"
+          >
+            덱 확인하기
+          </Link>
+        )}
+        {r.is_published && !r.upload_id && (
+          <p className="text-xs text-amber-700">업로드 기록을 찾을 수 없어요. 업로드 관리에서 확인해 주세요.</p>
+        )}
+      </>
+    )
+  const context = r.board === "request" ? "자료 요청게시판" : r.board === "free" ? "자유게시판" : "덱 상세"
+  const href = r.board ? "/boards?board=" + r.board + "&postId=" + r.parent_id : "/decks/" + r.parent_id
+  return (
+    <>
+      <p className="mt-3 text-sm text-gray-600">
+        {context} · {r.source_kind && sourceNames[r.source_kind]}
+      </p>
+      <h2 className="mt-1 text-lg font-bold">
+        {r.reason === "nickname" ? "신고 당시 닉네임" : "신고 당시 작성자"} ·{" "}
+        <bdi>{r.nickname || "작성자 정보 없음"}</bdi>
+      </h2>
+      {(r.title_snapshot || r.body_snapshot) && (
+        <div className="mt-3 rounded-lg border border-gray-200 px-4 py-3">
+          <p className="text-xs font-medium text-gray-500">신고 당시 내용</p>
+          {r.title_snapshot && <h3 className="mt-2 font-semibold">{r.title_snapshot}</h3>}
+          {r.body_snapshot && (
+            <p className="mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap text-sm leading-6">
+              {r.body_snapshot}
+            </p>
+          )}
+        </div>
+      )}
+      <p className="mt-2 text-xs text-gray-500">
+        원문이 수정되거나 삭제됐을 수 있어요. 신고 당시 기록과 함께 확인해 주세요.
+      </p>
+      <p className="mt-1 text-xs text-gray-500">대상 번호 {r.source_id}</p>
+      {r.parent_id && (
+        <Link
+          href={href}
+          prefetch={false}
+          className="mt-2 inline-block text-sm font-semibold text-blue-700 underline"
+        >
+          {r.board ? "게시글 열기" : "덱 열기"}
+        </Link>
+      )}
+    </>
+  )
 }
 
 export default function AdminReportsPage() {
-  const [reports, setReports] = useState<Report[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [filter, setFilter] = useState<Filter>("pending");
-  const [busyId, setBusyId] = useState<string | null>(null);
-
-  const loadReports = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const token = await getAccessToken();
-      const response = await fetch("/api/admin/reports", {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: "no-store",
-      });
-      const result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.error || "신고 목록을 불러오지 못했습니다.");
-      }
-      setReports(Array.isArray(result.reports) ? result.reports : []);
-    } catch (err) {
-      setReports([]);
-      setError(err instanceof Error ? err.message : "목록을 불러오지 못했습니다.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
+  const [queue, setQueue] = useState<Queue>("deck")
+  const [status, setStatus] = useState<Filter>("pending")
+  const [page, setPage] = useState(1)
+  const [revision, setRevision] = useState(0)
+  const [result, setResult] = useState<Result | null>(null)
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
+  const [busy, setBusy] = useState(false)
+  const lock = useRef(false)
+  const sessionRevision = useRef(0)
+  const refresh = useCallback(() => {
+    setResult(null)
+    setError("")
+    setRevision((n) => n + 1)
+  }, [])
   useEffect(() => {
-    void loadReports();
-  }, [loadReports]);
-
-  const visibleReports = useMemo(
-    () => reports.filter((item) => filter === "all" || item.status === filter),
-    [reports, filter]
-  );
-
-  async function changeStatus(report: Report, nextStatus: Status) {
-    if (busyId) return;
-    if (nextStatus === "dismissed" && !window.confirm("이 신고를 기각하시겠습니까?")) return;
-    setBusyId(report.id);
-    setNotice("");
-    try {
-      const token = await getAccessToken();
-      const response = await fetch("/api/admin/reports", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ reportId: report.id, status: nextStatus }),
-      });
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || "신고 상태 변경에 실패했습니다.");
+    let lastUser: string | null | undefined
+    const { data } = auth().onAuthStateChange((event, session) => {
+      const user = session?.user.id ?? null
+      if (event === "SIGNED_OUT" || (lastUser !== undefined && lastUser !== user)) {
+        sessionRevision.current++
+        setNotice("")
+        refresh()
       }
-      setNotice(`신고 상태가 '${statusNames[nextStatus]}'(으)로 변경됐어요.`);
-      await loadReports();
+      lastUser = user
+    })
+    const restore = (e: PageTransitionEvent) => {
+      if (e.persisted) refresh()
+    }
+    window.addEventListener("pageshow", restore)
+    return () => {
+      data.subscription.unsubscribe()
+      window.removeEventListener("pageshow", restore)
+    }
+  }, [refresh])
+  useEffect(() => {
+    const controller = new AbortController()
+    const version = sessionRevision.current
+    const run = async () => {
+      try {
+        const r: Result | null = await call(
+          "/api/admin/reports?queue=" + queue + "&status=" + status + "&page=" + page,
+          controller.signal,
+        )
+        if (controller.signal.aborted || version !== sessionRevision.current) return
+        if (page > 1 && (!r || r.reports?.length === 0)) {
+          setPage(1)
+          return
+        }
+        if (!r || r.queue !== queue || !Array.isArray(r.reports))
+          throw new Error("신고 관리 API 배포를 확인해 주세요.")
+        setResult(r)
+      } catch (err) {
+        if (!controller.signal.aborted && version === sessionRevision.current) {
+          setError(err instanceof Error ? err.message : "목록을 열 수 없어요.")
+        }
+      }
+    }
+    void run()
+    return () => controller.abort()
+  }, [queue, status, page, revision])
+
+  async function act(row: Report, next: Status | "hide") {
+    if (lock.current) return
+    const hide = next === "hide"
+    if (
+      hide &&
+      (queue !== "deck" ||
+        !row.upload_id ||
+        !row.is_published ||
+        !window.confirm("‘" + row.deck_title + "’ 덱의 공개를 중지할까요?"))
+    )
+      return
+    if (next === "dismissed" && !window.confirm("이 신고를 기각할까요?")) return
+    lock.current = true
+    setBusy(true)
+    setNotice("")
+    setError("")
+    const version = sessionRevision.current
+    try {
+      if (hide) {
+        await call("/api/admin/uploads/hide", undefined, { uploadId: row.upload_id })
+      } else {
+        await call("/api/admin/reports", undefined, {
+          queue,
+          reportId: row.id,
+          status: next,
+          previous: row.status,
+          ...(queue === "community" ? { updatedAt: row.updated_at } : {}),
+        })
+      }
+      if (sessionRevision.current === version) {
+        setNotice(
+          hide
+            ? "덱 공개 중지를 요청했어요. 다운로드 차단도 확인해 주세요."
+            : "신고 상태를 변경했어요. 현재 상태는 ‘" + states[next] + "’예요.",
+        )
+        refresh()
+      }
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "처리 중 오류가 발생했습니다.");
+      if (sessionRevision.current === version)
+        setError(err instanceof Error ? err.message : "처리 중 오류가 발생했어요.")
     } finally {
-      setBusyId(null);
+      lock.current = false
+      setBusy(false)
     }
   }
-
-  async function hideDeck(report: Report) {
-    if (busyId || !report.upload_id) return;
-    if (!window.confirm(
-      `다음 덱의 공개를 중지하시겠습니까?\n\n${report.deck_title}\n\n기존 관리자 공개 중지 기능을 실행합니다.`
-    )) return;
-    setBusyId(report.id);
-    setNotice("");
-    try {
-      const token = await getAccessToken();
-      const response = await fetch("/api/admin/uploads/hide", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ uploadId: report.upload_id }),
-      });
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || "공개 중지 요청에 실패했습니다.");
-      }
-      setNotice(result.message || "공개 중지를 요청했어요. 다운로드 차단 상태도 확인해 주세요.");
-      await loadReports();
-    } catch (err) {
-      window.alert(err instanceof Error ? err.message : "공개 중지 중 오류가 발생했습니다.");
-    } finally {
-      setBusyId(null);
-    }
-  }
-
+  const pages = result ? Math.ceil(result.total / result.limit) : 1
   return (
-    <main className="min-h-screen bg-[#F3F4F6] px-4 py-10 text-gray-900">
+    <main className="min-h-screen bg-gray-100 px-4 py-10 text-gray-900">
       <div className="mx-auto max-w-5xl">
-        <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <Link href="/admin/uploads" className="text-sm font-semibold text-blue-600 hover:underline">
-              ← 기존 업로드 관리
-            </Link>
-            <h1 className="mt-4 text-3xl font-bold">덱 신고 관리</h1>
-            <p className="mt-2 text-sm text-gray-500">
-              운영자 전용 · 신고된 덱을 확인하고 처리합니다.
-            </p>
-          </div>
+        <Link href="/admin/uploads" className="text-sm font-semibold text-blue-700">
+          ← 업로드 관리
+        </Link>
+        <div className="mt-4 flex items-center justify-between gap-3">
+          <h1 className="text-3xl font-extrabold">신고 관리</h1>
           <button
             type="button"
-            onClick={() => void loadReports()}
-            disabled={loading || busyId !== null}
-            className="rounded-xl bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            disabled={busy}
+            className={quiet}
+            onClick={() => {
+              setNotice("")
+              refresh()
+            }}
           >
-            {loading ? "불러오는 중..." : "목록 새로고침"}
+            새로고침
           </button>
-        </header>
-
+        </div>
+        <p className="mt-3 text-sm leading-6 text-gray-600">
+          처리 상태를 바꿔도 게시글, 댓글, 닉네임은 그대로 유지돼요. 덱 공개 중지는 별도로 진행해 주세요.
+        </p>
+        <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="신고 종류">
+          {(Object.keys(queues) as Queue[]).map((q) => (
+            <button
+              key={q}
+              type="button"
+              aria-pressed={queue === q}
+              disabled={busy}
+              className={queue === q ? primary : quiet}
+              onClick={() => {
+                setQueue(q)
+                setPage(1)
+                setStatus("pending")
+                setNotice("")
+                refresh()
+              }}
+            >
+              {queues[q]}
+              {result?.pending[q] != null ? " · 대기 " + result.pending[q] + "건" : ""}
+            </button>
+          ))}
+        </div>
+        <div className="mt-4 flex flex-wrap items-center gap-2" role="group" aria-label="처리 상태">
+          {(Object.keys(labels) as Filter[]).map((s) => (
+            <button
+              key={s}
+              type="button"
+              aria-pressed={status === s}
+              disabled={busy}
+              className={status === s ? primary : quiet}
+              onClick={() => {
+                setStatus(s)
+                setPage(1)
+                setNotice("")
+                refresh()
+              }}
+            >
+              {labels[s]}
+            </button>
+          ))}
+          {result && <span className="ml-auto text-sm text-gray-500">{result.total}건</span>}
+        </div>
         {notice && (
-          <p role="status" className="mb-5 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800">
+          <p role="status" className="mt-4 rounded-xl bg-blue-50 p-4 text-sm text-blue-900">
             {notice}
           </p>
         )}
-
-        {loading ? (
-          <div className="rounded-2xl bg-white p-10 text-center text-gray-500">신고 목록을 불러오는 중이에요...</div>
-        ) : error ? (
-          <div role="alert" className="rounded-2xl border border-red-200 bg-white p-8">
-            <h2 className="font-bold text-red-700">신고 목록 접근 또는 조회 오류</h2>
-            <p className="mt-3 text-sm">{error}</p>
-            <p className="mt-2 text-xs text-gray-500">관리자 계정과 Railway 서버 환경변수를 확인해 주세요.</p>
-          </div>
-        ) : (
-          <>
-            <section className="mb-6 rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-              <p className="text-sm text-gray-500">최근 신고 기록 (최대 100건)</p>
-              <p className="mt-2 text-3xl font-bold text-blue-600">{reports.length}건</p>
-              <p className="mt-2 text-sm text-gray-500">
-                처리 대기 {reports.filter((item) => item.status === "pending").length}건 · 확인 중 {reports.filter((item) => item.status === "reviewing").length}건
-              </p>
-            </section>
-
-            <div className="mb-5 flex flex-wrap gap-2" aria-label="신고 상태 필터">
-              {filters.map((item) => (
-                <button
-                  key={item.value}
-                  type="button"
-                  aria-pressed={filter === item.value}
-                  onClick={() => setFilter(item.value)}
-                  className={`rounded-lg border px-4 py-2 text-sm font-medium ${
-                    filter === item.value
-                      ? "border-blue-600 bg-blue-600 text-white"
-                      : "border-gray-200 bg-white text-gray-700 hover:bg-blue-50"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+        {error && (
+          <p role="alert" className="mt-4 rounded-xl bg-red-50 p-4 text-sm text-red-700">
+            {error}
+          </p>
+        )}
+        {!result && !error && (
+          <p className="py-10 text-center" role="status">
+            신고 내역을 불러오고 있어요…
+          </p>
+        )}
+        {result?.reports.length === 0 && (
+          <p className="mt-5 rounded-xl bg-white p-10 text-center text-gray-600">해당하는 신고가 없어요.</p>
+        )}
+        {result?.reports.map((r) => (
+          <article
+            key={r.id}
+            className="mt-5 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm [overflow-wrap:anywhere] sm:p-7"
+          >
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <strong className="rounded-md bg-amber-50 px-2 py-1.5 text-amber-800">
+                {reasons[r.reason] ?? r.reason}
+              </strong>
+              <time className="text-gray-500" dateTime={r.created_at}>
+                {date.format(new Date(r.created_at))}
+              </time>
+              <span className="ml-auto font-semibold text-blue-700">{states[r.status]}</span>
             </div>
-
-            {visibleReports.length === 0 ? (
-              <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-gray-500">
-                해당 상태의 신고 내역이 없어요.
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {visibleReports.map((report) => (
-                  <article key={report.id} className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <span className="rounded-lg bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
-                          {reasonNames[report.reason] || report.reason}
-                        </span>
-                        <h2 className="mt-3 break-words text-xl font-bold">{report.deck_title}</h2>
-                      </div>
-                      <span className="rounded-lg bg-gray-100 px-3 py-2 text-sm font-semibold text-gray-700">
-                        {statusNames[report.status] || report.status}
-                      </span>
-                    </div>
-
-                    <p className="mt-4 whitespace-pre-wrap rounded-xl bg-gray-50 p-4 text-sm leading-7 text-gray-700">
-                      {report.details || "신고자가 상세 내용을 입력하지 않았습니다."}
-                    </p>
-
-                    <div className="mt-4 space-y-2 text-xs text-gray-500">
-                      <p>신고 시각: {new Date(report.created_at).toLocaleString("ko-KR")}</p>
-                      <p>공개 상태: {report.is_published === true ? "공개 중" : report.is_published === false ? "비공개" : "확인 필요"}</p>
-                      <p className="break-all">신고 ID: {report.id}</p>
-                      {report.is_published === true && (
-                        <p>
-                          <Link href={`/decks/${report.deck_id}`} className="font-semibold text-blue-600 hover:underline">
-                            해당 덱 확인하기 →
-                          </Link>
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="mt-5 flex flex-wrap gap-2 border-t border-gray-100 pt-4">
-                      {report.status !== "reviewing" && (
-                        <button type="button" disabled={busyId !== null}
-                          onClick={() => void changeStatus(report, "reviewing")}
-                          className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-semibold hover:bg-gray-50 disabled:opacity-50">
-                          확인 중으로 변경
-                        </button>
-                      )}
-                      {report.is_published === true && report.upload_id && (
-                        <button type="button" disabled={busyId !== null}
-                          onClick={() => void hideDeck(report)}
-                          className="rounded-lg border border-red-300 bg-white px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50">
-                          {busyId === report.id ? "처리 중..." : "덱 공개 중지"}
-                        </button>
-                      )}
-                      {report.status !== "resolved" && (
-                        <button type="button" disabled={busyId !== null}
-                          onClick={() => void changeStatus(report, "resolved")}
-                          className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50">
-                          처리 완료
-                        </button>
-                      )}
-                      {report.status !== "dismissed" && (
-                        <button type="button" disabled={busyId !== null}
-                          onClick={() => void changeStatus(report, "dismissed")}
-                          className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50">
-                          기각
-                        </button>
-                      )}
-                      {report.status !== "pending" && (
-                        <button type="button" disabled={busyId !== null}
-                          onClick={() => void changeStatus(report, "pending")}
-                          className="rounded-lg px-4 py-2 text-sm font-semibold text-gray-500 hover:bg-gray-100 disabled:opacity-50">
-                          접수 대기로 복구
-                        </button>
-                      )}
-                    </div>
-                    {report.is_published === true && !report.upload_id && (
-                      <p className="mt-3 text-xs text-amber-700">연결된 업로드 기록이 없어 여기서 공개 중지할 수 없습니다. 기존 관리자 페이지에서 확인해 주세요.</p>
-                    )}
-                  </article>
+            <Original report={r} community={queue === "community"} />
+            <div className="my-4 rounded-xl bg-gray-50 p-4">
+              <h3 className="text-xs font-bold text-gray-600">신고자 설명</h3>
+              <p className="mt-2 whitespace-pre-wrap text-sm leading-6">{r.details || "추가 설명이 없어요."}</p>
+            </div>
+            <p className="text-xs text-gray-500">신고 번호 {r.id}</p>
+            <div className="mt-4 flex flex-wrap gap-2 border-t border-gray-100 pt-4">
+              {queue === "deck" && r.is_published && r.upload_id && (
+                <button disabled={busy} className={warning} type="button" onClick={() => void act(r, "hide")}>
+                  덱 공개 중지
+                </button>
+              )}
+              {(["reviewing", "resolved", "dismissed", "pending"] as Status[])
+                .filter((s) => s !== r.status)
+                .map((s) => (
+                  <button
+                    type="button"
+                    key={s}
+                    className={s === "resolved" ? primary : quiet}
+                    disabled={busy}
+                    onClick={() => void act(r, s)}
+                  >
+                    {s === "pending" ? "접수 대기로 복구" : s === "reviewing" ? "확인 시작" : states[s]}
+                  </button>
                 ))}
-              </div>
-            )}
-          </>
+            </div>
+          </article>
+        ))}
+        {pages > 1 && (
+          <nav className="mt-6 flex items-center justify-center gap-4" aria-label="신고 목록 페이지">
+            <button
+              type="button"
+              disabled={busy || page === 1}
+              className={quiet}
+              onClick={() => {
+                setPage(page - 1)
+                refresh()
+                window.scrollTo(0, 0)
+              }}
+            >
+              이전
+            </button>
+            <span>
+              {page} / {pages}
+            </span>
+            <button
+              type="button"
+              disabled={busy || page >= pages}
+              className={quiet}
+              onClick={() => {
+                setPage(page + 1)
+                refresh()
+                window.scrollTo(0, 0)
+              }}
+            >
+              다음
+            </button>
+          </nav>
         )}
       </div>
     </main>
-  );
+  )
 }
