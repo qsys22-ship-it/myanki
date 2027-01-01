@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
 import AuthNav from './AuthNav'
 
 type Deck = {
@@ -135,6 +136,131 @@ async function fetchDecks(baseUrl: string, apiKey: string, signal: AbortSignal):
   return all
 }
 
+// 상단 게시판 메뉴. 두 탭의 고유 주소로 바로 이동합니다.
+function BoardDropdown() {
+  const [mode, setMode] = useState<'closed' | 'hover' | 'open'>('closed')
+  const open = mode !== 'closed'
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const timer = useRef<number | null>(null)
+
+  const cancelClose = useCallback(() => {
+    if (timer.current !== null) window.clearTimeout(timer.current)
+    timer.current = null
+  }, [])
+
+  const close = useCallback(() => {
+    cancelClose()
+    setMode('closed')
+  }, [cancelClose])
+
+  useEffect(() => {
+    if (!open) return
+    function outside(event: PointerEvent) {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) close()
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      if (root.current?.contains(document.activeElement)) {
+        event.preventDefault()
+        trigger.current?.focus()
+      }
+      close()
+    }
+    document.addEventListener('pointerdown', outside, true)
+    document.addEventListener('keydown', escape)
+    window.addEventListener('blur', close)
+    return () => {
+      cancelClose()
+      document.removeEventListener('pointerdown', outside, true)
+      document.removeEventListener('keydown', escape)
+      window.removeEventListener('blur', close)
+    }
+  }, [open, close, cancelClose])
+
+  const itemClass = 'flex min-h-11 items-center gap-3 whitespace-nowrap rounded-lg px-3 py-2.5 text-sm font-medium text-gray-800 transition-colors hover:bg-blue-50 hover:text-blue-700 focus-visible:bg-blue-50 focus-visible:text-blue-700 focus-visible:outline-2 focus-visible:outline-blue-600'
+
+  return (
+    <div
+      ref={root}
+      className="relative shrink-0"
+      onPointerEnter={(event) => {
+        if (event.pointerType !== 'mouse') return
+        cancelClose()
+        setMode(value => value === 'closed' ? 'hover' : value)
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== 'mouse' || !open) return
+        cancelClose()
+        // 메뉴 쪽으로 비스듬히 이동해도 바로 닫히지 않도록 합니다.
+        timer.current = window.setTimeout(() => {
+          timer.current = null
+          if (!panel.current?.contains(document.activeElement)) setMode('closed')
+        }, 160)
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) close()
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+        event.preventDefault()
+        const down = event.key === 'ArrowDown'
+        cancelClose()
+        setMode('open')
+        window.requestAnimationFrame(() => {
+          if (!panel.current || panel.current.hidden) return
+          const links = Array.from(panel.current.querySelectorAll('a'))
+          const index = links.findIndex(link => link === document.activeElement)
+          const next = index < 0 ? (down ? 0 : links.length - 1) : (index + (down ? 1 : -1) + links.length) % links.length
+          links[next]?.focus()
+        })
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        aria-expanded={open}
+        aria-controls="home-board-links"
+        onClick={() => {
+          cancelClose()
+          // 마우스를 올린 뒤 처음 클릭해도 목록이 닫히지 않습니다.
+          setMode(value => value === 'open' ? 'closed' : 'open')
+        }}
+        className={`inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 text-sm font-semibold transition-colors hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-blue-600 lg:min-h-10 ${open ? 'bg-blue-50 text-blue-700' : 'text-gray-800'}`}
+      >
+        게시판
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor"
+          strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
+          className={`transition-transform motion-reduce:transition-none ${open ? 'rotate-180' : ''}`}>
+          <path d="m4 6 4 4 4-4" />
+        </svg>
+      </button>
+
+      {/* 버튼과 목록 사이의 여백도 마우스가 지나갈 수 있는 영역입니다. */}
+      <div ref={panel} id="home-board-links" hidden={!open}
+        className="absolute right-0 top-full z-50 w-48 pt-2 sm:left-1/2 sm:right-auto sm:-translate-x-1/2">
+        <div className="rounded-xl border border-gray-200 bg-white p-1.5 shadow-lg">
+          <Link href="/boards?board=free" prefetch={false} className={itemClass} onClick={close}>
+            <svg aria-hidden="true" className="shrink-0 text-blue-600" viewBox="0 0 24 24" width="18" height="18"
+              fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 4h14a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-9l-6 4v-4a3 3 0 0 1-2-3V7a3 3 0 0 1 3-3ZM7 11h.1m4.8 0h.1m4.8 0h.1" />
+            </svg>
+            자유게시판
+          </Link>
+          <Link href="/boards?board=request" prefetch={false} className={itemClass} onClick={close}>
+            <svg aria-hidden="true" className="shrink-0 text-blue-600" viewBox="0 0 24 24" width="18" height="18"
+              fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 2h10l5 5v15H5zM14 2v6h6M9 12h7m-7 4h5" />
+            </svg>
+            자료 요청게시판
+          </Link>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function Home() {
   const [decks, setDecks] = useState<Deck[]>([])
   const [nicknames, setNicknames] = useState<Record<string, string>>({})
@@ -231,9 +357,12 @@ export default function Home() {
           <a href="/" className="flex items-center gap-2 text-2xl font-extrabold tracking-tight text-blue-600">
             <span aria-hidden="true">📚</span> MyAnki
           </a>
-          <nav className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm font-medium">
-            <a href="#decks" className="hover:text-blue-600">덱 탐색</a>
-            <a href="#categories" className="hover:text-blue-600">카테고리</a>
+          <nav aria-label="주요 메뉴" className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm font-medium">
+            <div className="flex items-center gap-3 whitespace-nowrap sm:gap-4">
+              <a href="#decks" className="inline-flex min-h-11 items-center hover:text-blue-600 lg:min-h-10">덱 탐색</a>
+              <a href="#categories" className="inline-flex min-h-11 items-center hover:text-blue-600 lg:min-h-10">카테고리</a>
+              <BoardDropdown />
+            </div>
             <a href="https://docs.ankiweb.net/" target="_blank" rel="noopener noreferrer" className="hover:text-blue-600">안키 가이드 ↗</a>
             <a href="https://apps.ankiweb.net/" target="_blank" rel="noopener noreferrer" className="rounded-lg bg-blue-50 px-3 py-2 text-blue-700 hover:bg-blue-100">안키 설치 ↗</a>
             <a href="/upload" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700">덱 업로드</a>
