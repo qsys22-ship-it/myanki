@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
 
-// app/api/deck-comments/route.ts
+// app/api/deck-comments/route.ts · 151-2
 // GET    ?deckId=...&page=1      최신 댓글부터 20개씩
 // POST   ?deckId=...             JSON { "body": "댓글 내용" }
 // PATCH  ?deckId=...&commentId=...  JSON { "body": "수정 내용" }
@@ -95,13 +95,14 @@ async function readBody(request: Request) {
 }
 
 async function listComments(deckId: string, viewerId: string | null, page: number): Promise<Response> {
-  // 서버 권한으로 읽는 쿼리 자체에 공개 조건을 적용합니다.
+  // 숨긴 댓글은 전체 개수와 페이지 범위를 계산하기 전에 제외합니다.
   const admin = getSupabaseAdmin();
   const start = (page - 1) * PAGE_SIZE;
   const { data, count, error } = await admin
     .from("deck_comments")
     .select("id,user_id,body,created_at,edited_at,decks!inner(id)", { count: "exact" })
     .eq("deck_id", deckId)
+    .eq("is_hidden", false)
     .eq("decks.is_published", true)
     .order("created_at", { ascending: false })
     .order("id", { ascending: false })
@@ -213,7 +214,7 @@ async function handle(request: Request, method: Method) {
     const userId = data.user.id;
     if (method === "GET") return await listComments(deckId, userId, page);
 
-    // 모든 변경은 회원 권한으로 실행합니다. 148-1의 DB 정책도 작성자와 공개 여부를 확인합니다.
+    // 작성자 권한으로만 저장합니다. 숨긴 댓글은 DB 정책과 아래 두 변경 요청에서 제외합니다.
     if (method === "POST") {
       const body = await readBody(request);
       if (typeof body !== "string") return body;
@@ -225,14 +226,14 @@ async function handle(request: Request, method: Method) {
     if (!commentId) return fail("댓글 ID를 확인해 주세요.", 400);
     if (method === "DELETE") {
       const result = await member.from("deck_comments").delete()
-        .eq("id", commentId).eq("deck_id", deckId).eq("user_id", userId).select("id");
+        .eq("id", commentId).eq("deck_id", deckId).eq("user_id", userId).eq("is_hidden", false).select("id");
       return writeResult(deckId, method, result);
     }
 
     const body = await readBody(request);
     if (typeof body !== "string") return body;
     const result = await member.from("deck_comments").update({ body })
-      .eq("id", commentId).eq("deck_id", deckId).eq("user_id", userId).select("id");
+      .eq("id", commentId).eq("deck_id", deckId).eq("user_id", userId).eq("is_hidden", false).select("id");
     return writeResult(deckId, method, result);
   } catch {
     return fail("댓글 처리 중 오류가 발생했어요. 목록을 새로고침해 주세요.", 503);
