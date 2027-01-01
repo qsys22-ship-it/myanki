@@ -2,7 +2,10 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
 import { validateApkg } from "../../../../lib/validateApkg";
-import { generateApkgPreviews } from "../../../../lib/generateApkgPreviews";
+import { analyzeApkg } from "../../../../lib/generateApkgPreviews";
+
+// app/api/upload/complete/route.ts · MyAnki 153-4
+export const runtime = "nodejs";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const UUID_PATTERN =
@@ -185,7 +188,7 @@ export async function POST(request: Request) {
       `${uploadId}.apkg`
     );
 
-    if (!validation.valid) {
+    if (validation.valid === false) {
       const { error: statusError } = await admin
         .from("deck_uploads")
         .update({ status: "failed" })
@@ -219,6 +222,10 @@ export async function POST(request: Request) {
       let deckId: string | null = null;
 
       try {
+        // 검사를 통과한 원본 파일에서 상세정보와 미리보기를 한 번에 만듭니다.
+        // 클라이언트가 보낸 카드 수나 용량은 사용하지 않습니다.
+        const { details, previews } = analyzeApkg(bytes);
+
         // 비공개 검사를 통과한 파일을 공개 저장소에 등록
         const { error: storageError } = await admin.storage
           .from("apkg-files")
@@ -244,7 +251,8 @@ export async function POST(request: Request) {
           .eq("id", userId)
           .maybeSingle();
 
-        // 덱 정보를 먼저 비공개 상태로 생성
+        // 공개 전 덱과 분석값을 한 행에 함께 저장합니다.
+        // 파일에서 확인하지 못한 항목은 NULL로 두고 0장과 false는 그대로 보존합니다.
         const { data: newDeck, error: deckError } = await admin
           .from("decks")
           .insert({
@@ -255,11 +263,16 @@ export async function POST(request: Request) {
             author_name: profile?.nickname || "익명",
             uploader_id: userId,
             is_published: false,
+            apkg_card_count: details.apkg_card_count,
+            apkg_size_bytes: details.apkg_size_bytes ?? bytes.byteLength,
+            apkg_has_images: details.apkg_has_images,
+            apkg_has_audio: details.apkg_has_audio,
           })
           .select("id")
           .single();
 
         if (deckError || !newDeck) {
+          console.error("덱과 상세정보 저장 실패", deckError?.code);
           throw new Error("덱 등록에 실패했습니다.");
         }
 
@@ -295,13 +308,10 @@ export async function POST(request: Request) {
           throw new Error("덱 공개 처리에 실패했습니다.");
         }
 
-        // 덱 공개 성공 후 자동 미리보기 생성. 미리보기 오류로 정상 덱 공개를 취소하지 않습니다.
-        // 기존의 파일 검사, 자동 공개, 업로드 중복 방지 흐름은 그대로 유지합니다.
+        // 공개 성공 후 앞서 만든 미리보기만 저장합니다. 이미지 저장 실패로 덱 공개를 취소하지 않습니다.
         let previewCount = 0;
         try {
-          const generatedPreviews = generateApkgPreviews(bytes);
-
-          for (const preview of generatedPreviews) {
+          for (const preview of previews) {
             // 사용자별 / 덱별로 분리하여 경로 충돌 방지
             const previewPath = `${userId}/${deckId}/${preview.fileName}`;
 
@@ -342,7 +352,7 @@ export async function POST(request: Request) {
           }
         } catch (previewError) {
           console.warn(
-            "미리보기 생성 또는 저장을 생략합니다:",
+            "미리보기 저장을 생략합니다:",
             previewError instanceof Error ? previewError.message : previewError
           );
         }
