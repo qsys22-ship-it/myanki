@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { getSupabaseAdmin } from "../../../lib/supabaseAdmin";
 
-// app/api/boards/route.ts | MyAnki 149-2
+// app/api/boards/route.ts | MyAnki 152-2
 // 모든 요청에 board=free 또는 board=request를 지정합니다.
 // GET    ?board=free&page=1&q=검색어                    글 목록 (제목 검색)
 // GET    ?board=free&postId=...                        글 상세
@@ -249,12 +252,25 @@ async function readBoard(options: Options, viewer: string | null): Promise<Respo
   });
 }
 
-type WriteResult = { data: { id: string }[] | null; error: { code: string } | null };
+type WriteResult = { data: { id: string }[] | null; error: { code: string; message?: string } | null };
 
 function written(options: Options, method: Method, result: WriteResult) {
   const { board, target, postId } = options;
   if (result.error) {
     const code = result.error.code;
+    if (method === "POST" && code === "PT429") {
+      const message = result.error.message;
+      if (message === "작성 간격 제한") {
+        return fail(target === "post" ? "게시글은 60초에 한 번 작성할 수 있어요." : "댓글은 10초에 한 번 작성할 수 있어요.", 429);
+      }
+      if (message === "일일 작성 제한") {
+        return fail(target === "post" ? "오늘 게시글 작성 한도(20개)를 초과했어요. 내일 다시 작성해 주세요." : "오늘 댓글 작성 한도(100개)를 초과했어요. 내일 다시 작성해 주세요.", 429);
+      }
+      if (message === "동일 내용 반복 등록 제한") {
+        return fail("동일한 내용을 반복해서 등록할 수 없어요.", 429);
+      }
+      return fail("작성 제한에 도달했어요. 잠시 후 다시 시도해 주세요.", 429);
+    }
     if (code === "23514") return fail("글자 수와 입력 내용을 확인해 주세요.", 400);
     if (code === "23503") return fail("게시글을 찾을 수 없어요.", 404);
     if (code === "42501") return fail("이 작업을 할 권한이 없어요.", 403);
