@@ -5,7 +5,6 @@ import { validateApkg } from "../../../../lib/validateApkg";
 import { analyzeApkg } from "../../../../lib/generateApkgPreviews";
 
 // app/api/upload/complete/route.ts · MyAnki 153-4
-export const runtime = "nodejs";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
 const UUID_PATTERN =
