@@ -4,7 +4,7 @@ import Link from "next/link"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createClient } from "@supabase/supabase-js"
 
-// app/admin/reports/page.tsx · 150-3
+// app/admin/reports/page.tsx · 151-4
 const queues = { deck: "덱 신고", community: "게시글·댓글·닉네임" }
 const states = { pending: "접수 대기", reviewing: "확인 중", resolved: "처리 완료", dismissed: "기각" }
 const reasons: Record<string, string> = {
@@ -21,7 +21,19 @@ const sourceNames = { deck: "덱", deck_comment: "덱 댓글", board_post: "게�
 type Queue = keyof typeof queues
 type Status = keyof typeof states
 type Filter = Status | "all"
+const visibilityLabels = {
+  visible: "공개 중", hidden: "숨김 상태", parent_hidden: "상위 게시글 또는 덱 비공개",
+  unsupported: "숨김·복구 대상 아님", unavailable: "공개 상태 확인 불가",
+  missing: "원문 없음", changed: "신고 이후 원문 변경",
+} as const
+type Visibility = {
+  state: keyof typeof visibilityLabels
+  version: number | null
+  action: "hide" | "restore" | null
+  parentVisible: boolean | null
+}
 type Report = {
+  visibility?: Visibility
   id: string
   status: Status
   reason: string
@@ -131,6 +143,11 @@ function Original({ report: r, community }: { report: Report; community: boolean
       <p className="mt-2 text-xs text-gray-500">
         원문이 수정되거나 삭제됐을 수 있어요. 신고 당시 기록과 함께 확인해 주세요.
       </p>
+      <p className="mt-2 text-sm font-semibold text-gray-700">
+        원문 상태: {r.visibility ? visibilityLabels[r.visibility.state] ?? "확인 불가" : "확인 불가"}
+      </p>
+      {r.visibility?.state === "changed" && <p className="text-xs text-amber-700">신고 당시와 원문이 달라 숨김·복구할 수 없어요.</p>}
+      {r.visibility?.state === "hidden" && r.visibility.parentVisible === false && <p className="text-xs text-gray-500">댓글을 복구해도 상위 콘텐츠가 비공개이면 표시되지 않아요.</p>}
       <p className="mt-1 text-xs text-gray-500">대상 번호 {r.source_id}</p>
       {r.parent_id && (
         <Link
@@ -253,6 +270,34 @@ export default function AdminReportsPage() {
       setBusy(false)
     }
   }
+  async function moderate(row: Report, action: "hide" | "restore") {
+    const v = row.visibility
+    if (lock.current || queue !== "community" || !v || v.action !== action ||
+        typeof v.version !== "number" || !Number.isSafeInteger(v.version) || !row.updated_at) return
+    if (!window.confirm(action === "hide" ? "신고된 원문을 숨길까요? 신고 처리 상태는 유지돼요." : "숨긴 원문을 복구할까요? 상위 콘텐츠가 비공개이면 표시되지 않을 수 있어요.")) return
+    lock.current = true
+    setBusy(true)
+    setNotice("")
+    setError("")
+    const session = sessionRevision.current
+    try {
+      await call("/api/admin/reports", undefined, {
+        queue: "community", action, reportId: row.id, version: v.version, updatedAt: row.updated_at,
+      })
+      if (sessionRevision.current === session) {
+        setNotice(action === "hide" ? "원문을 숨겼어요." : "원문의 숨김을 해제했어요.")
+        refresh()
+      }
+    } catch (err) {
+      if (sessionRevision.current === session) {
+        setResult(null)
+        setError(err instanceof Error ? err.message : "처리 중 오류가 발생했어요. 새로고침해 주세요.")
+      }
+    } finally {
+      lock.current = false
+      setBusy(false)
+    }
+  }
   const pages = result ? Math.ceil(result.total / result.limit) : 1
   return (
     <main className="min-h-screen bg-gray-100 px-4 py-10 text-gray-900">
@@ -275,7 +320,7 @@ export default function AdminReportsPage() {
           </button>
         </div>
         <p className="mt-3 text-sm leading-6 text-gray-600">
-          처리 상태를 바꿔도 게시글, 댓글, 닉네임은 그대로 유지돼요. 덱 공개 중지는 별도로 진행해 주세요.
+          신고 처리 상태와 원문 공개 상태는 별개예요. 게시글·댓글 숨김 및 복구, 덱 공개 중지는 별도 버튼으로 진행해 주세요.
         </p>
         <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="신고 종류">
           {(Object.keys(queues) as Queue[]).map((q) => (
@@ -360,6 +405,13 @@ export default function AdminReportsPage() {
               {queue === "deck" && r.is_published && r.upload_id && (
                 <button disabled={busy} className={warning} type="button" onClick={() => void act(r, "hide")}>
                   덱 공개 중지
+                </button>
+              )}
+              {queue === "community" && r.visibility?.action && typeof r.visibility.version === "number" && r.updated_at && (
+                <button type="button" disabled={busy}
+                  className={r.visibility.action === "hide" ? warning : quiet}
+                  onClick={() => { const action = r.visibility?.action; if (action) void moderate(r, action) }}>
+                  {r.visibility.action === "hide" ? "원문 숨기기" : "원문 복구"}
                 </button>
               )}
               {(["reviewing", "resolved", "dismissed", "pending"] as Status[])
