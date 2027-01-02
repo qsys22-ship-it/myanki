@@ -59,11 +59,16 @@ function statusLabel(upload: MyUpload) {
   return labels[upload.status] ?? "상태 확인 필요"
 }
 
+// 내 덱의 업로드일과 좋아요를 누른 날 모두 한국 날짜로 표시합니다.
+const accountDateFormat = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+})
+
 function formatDate(value: string | null) {
   if (!value) return "날짜 정보 없음"
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return "날짜 정보 없음"
-  return new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium" }).format(date)
+  return accountDateFormat.format(date)
 }
 
 const LIKES_PER_PAGE = 10
