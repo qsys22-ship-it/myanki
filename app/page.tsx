@@ -277,6 +277,356 @@ function BoardDropdown() {
   )
 }
 
+// 155-2 · 알림은 로그인 회원의 세션으로만 요청합니다.
+const INBOX_SIZE = 10
+const noticeKinds = {
+  deck_comment: '내 덱에 새 댓글',
+  board_comment: '자유게시판에 새 댓글',
+  request_comment: '자료 요청에 새 댓글',
+} as const
+
+type Notice = {
+  id: string
+  kind: keyof typeof noticeKinds
+  target_id: string
+  title: string | null
+  created_at: string
+  read_at: string | null
+}
+type InboxResult = { items: Notice[]; unread_count: number; has_more: boolean }
+
+const noticeTime = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+
+function noticeUrl(item: Notice) {
+  const id = encodeURIComponent(item.target_id)
+  if (item.kind === 'deck_comment') return `/decks/${id}#comments`
+  const board = item.kind === 'request_comment' ? 'request' : 'free'
+  return `/boards?board=${board}&postId=${id}`
+}
+
+function isInbox(value: unknown): value is InboxResult {
+  if (!value || typeof value !== 'object') return false
+  const data = value as Partial<InboxResult>
+  const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
+  return typeof data.unread_count === 'number' && Number.isSafeInteger(data.unread_count)
+    && data.unread_count >= 0 && typeof data.has_more === 'boolean'
+    && Array.isArray(data.items) && data.items.every(item =>
+      item && uuid.test(item.id) && uuid.test(item.target_id)
+      && Object.prototype.hasOwnProperty.call(noticeKinds, item.kind)
+      && (item.title === null || typeof item.title === 'string')
+      && typeof item.created_at === 'string' && Number.isFinite(Date.parse(item.created_at))
+      && (item.read_at === null || typeof item.read_at === 'string')
+    )
+}
+
+// 로그인과 갱신은 기존 AuthNav의 Supabase 클라이언트가 전담합니다.
+// 이 페이지에서는 supabase-js 기본 브라우저 저장소를 읽기만 합니다.
+function inboxSessionKey() {
+  const host = new URL(process.env.NEXT_PUBLIC_SUPABASE_URL!).hostname
+  return 'sb-' + host.split('.')[0] + '-auth-token'
+}
+
+function currentInboxSession() {
+  try {
+    const raw = window.localStorage.getItem(inboxSessionKey())
+    if (!raw) return null
+    const session = JSON.parse(raw) as {
+      user?: { id?: string; is_anonymous?: boolean }
+      access_token?: string
+      expires_at?: number
+    } | null
+    if (!session?.user || session.user.is_anonymous || typeof session.user.id !== 'string'
+      || !session.user.id || typeof session.access_token !== 'string' || !session.access_token
+      || typeof session.expires_at !== 'number' || session.expires_at * 1000 <= Date.now()) return null
+    return { id: session.user.id, token: session.access_token }
+  } catch {
+    return null
+  }
+}
+
+function NotificationBell() {
+  const [member, setMember] = useState<string | null>(null)
+  useEffect(() => {
+    const sync = () => setMember(currentInboxSession()?.id ?? null)
+    // 메시지의 내용은 사용하지 않고 현재 브라우저의 계정만 재확인합니다.
+    let channel: BroadcastChannel | undefined
+    try {
+      channel = new BroadcastChannel(inboxSessionKey())
+      channel.onmessage = sync
+    } catch {
+      // BroadcastChannel을 지원하지 않는 환경은 탭 내 변경을 별도로 확인합니다.
+    }
+    const fallback = channel ? undefined : window.setInterval(sync, 3000)
+    window.addEventListener('storage', sync)
+    window.addEventListener('pageshow', sync)
+    window.addEventListener('focus', sync)
+    document.addEventListener('visibilitychange', sync)
+    sync()
+    return () => {
+      channel?.close()
+      window.clearInterval(fallback)
+      window.removeEventListener('storage', sync)
+      window.removeEventListener('pageshow', sync)
+      window.removeEventListener('focus', sync)
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [])
+  // 계정이 바뀌면 이전 목록과 진행 중인 요청을 함께 정리합니다.
+  return member ? <MemberInbox key={member} member={member} /> : null
+}
+
+// 사용자 ID를 매개변수로 보내지 않습니다. DB 함수가 토큰의 auth.uid()로 소유자를 확인합니다.
+async function inboxRpc(member: string, action: 'get' | 'read', params: Record<string, unknown>, signal: AbortSignal) {
+  const session = currentInboxSession()
+  if (!session || session.id !== member || signal.aborted) throw new Error('session')
+  const url = new URL(`/rest/v1/rpc/myanki_${action}_notifications`, process.env.NEXT_PUBLIC_SUPABASE_URL!)
+  const response = await fetch(url, {
+    method: 'POST', cache: 'no-store', signal,
+    headers: {
+      apikey: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+      Authorization: `Bearer ${session.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  })
+  if (!response.ok) throw new Error('notification_request')
+  const result: unknown = await response.json()
+  if (signal.aborted || currentInboxSession()?.id !== member) throw new Error('session')
+  return result
+}
+
+function MemberInbox({ member }: { member: string }) {
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const query = useRef<AbortController | null>(null)
+  const write = useRef<AbortController | null>(null)
+  const [open, setOpen] = useState(false)
+  const [unread, setUnread] = useState<number | null>(null)
+  const [page, setPage] = useState(0)
+  const [inbox, setInbox] = useState<InboxResult | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  const load = useCallback(async (index: number | null) => {
+    if (write.current) return
+    query.current?.abort()
+    const controller = new AbortController()
+    query.current = controller
+    const timer = window.setTimeout(() => controller.abort(), 12000)
+    if (index !== null) {
+      setLoading(true)
+      setInbox(null)
+      setError('')
+      setPage(index)
+    }
+    try {
+      const data = await inboxRpc(member, 'get', {
+        p_limit: index === null ? 0 : INBOX_SIZE,
+        p_offset: (index ?? 0) * INBOX_SIZE,
+      }, controller.signal)
+      if (query.current !== controller) return
+      if (!isInbox(data)) throw new Error('notification_format')
+      setUnread(data.unread_count)
+      if (index !== null) {
+        setInbox(data)
+        if (list.current) list.current.scrollTop = 0
+      }
+    } catch {
+      if (query.current !== controller) return
+      setUnread(null)
+      if (index !== null) setError('알림을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.')
+    } finally {
+      window.clearTimeout(timer)
+      if (query.current === controller) {
+        query.current = null
+        setLoading(false)
+      }
+    }
+  }, [member])
+
+  useEffect(() => {
+    // 닫혀 있을 때는 개수만 조회합니다. 화면이 숨겨지면 주기적 요청도 멈춥니다.
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && !query.current && !write.current) {
+        void load(open ? 0 : null)
+      }
+    }
+    refresh()
+    const interval = open ? undefined : window.setInterval(refresh, 90000)
+    document.addEventListener('visibilitychange', refresh)
+    function onRestore(event: PageTransitionEvent) { if (event.persisted) refresh() }
+    window.addEventListener('pageshow', onRestore)
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('pageshow', onRestore)
+      query.current?.abort()
+      query.current = null
+    }
+  }, [open, load])
+
+  useEffect(() => () => {
+    write.current?.abort()
+    write.current = null
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false)
+    }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        trigger.current?.focus()
+      }
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('focusin', outside)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('focusin', outside)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [open])
+
+  // 한 알림을 읽거나, 사용자가 '모두 읽음'을 선택했을 때만 전체를 처리합니다.
+  async function mark(item: Notice | null, follow = false) {
+    if (write.current || query.current) return
+    const controller = new AbortController()
+    write.current = controller
+    setSaving(true)
+    setError('')
+    const timer = window.setTimeout(() => controller.abort(), 10000)
+    try {
+      const changed = await inboxRpc(member, 'read', {
+        p_id: item ? item.id : null, p_all: item === null,
+      }, controller.signal)
+      if (write.current !== controller) return
+      if (typeof changed !== 'number' || !Number.isSafeInteger(changed) || changed < 0) throw new Error('read')
+      setUnread(n => n === null ? null : Math.max(0, n - changed))
+      write.current = null
+      setSaving(false)
+      if (!list.current) {
+        void load(null)
+        return
+      }
+      if (item && follow) {
+        window.location.assign(noticeUrl(item))
+        return
+      }
+      void load(page)
+    } catch {
+      if (write.current === controller) {
+        setError('읽음 상태를 확인하지 못했어요. 새로고침 후 다시 시도해 주세요.')
+        write.current = null
+        setSaving(false)
+      }
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
+  const busy = loading || saving
+  const smallButton = 'rounded-lg px-2 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 focus-visible:outline-blue-600 disabled:cursor-default disabled:text-gray-400'
+  return (
+    <div ref={root} className="shrink-0">
+      <button type="button" ref={trigger} aria-controls="myanki-notices" aria-expanded={open}
+        aria-label={unread === null ? '알림' : `알림, 읽지 않은 알림 ${unread}개`}
+        onClick={() => { setInbox(null); setError(''); setOpen(v => !v) }}
+        className={`relative grid h-11 w-11 place-items-center rounded-full focus-visible:outline-blue-600 ${open ? 'bg-blue-50 text-blue-700' : 'text-gray-700 hover:bg-gray-100'}`}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round" className="h-[23px] w-[23px]">
+          <path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 6-2.5 8h17C20.5 15 18 15 18 9M10 20a2.5 2.5 0 0 0 4 0" />
+        </svg>
+        {unread !== null && unread > 0 && (
+          <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 min-w-[18px] rounded-full bg-blue-600 px-1 text-center text-[11px] font-bold leading-[18px] text-white ring-2 ring-white">
+            {unread > 99 ? '99+' : unread}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <section id="myanki-notices" aria-labelledby="notices-title"
+          className="absolute right-3 top-full z-[60] -mt-1 flex max-h-[min(32rem,58dvh)] sm:max-h-[min(32rem,65dvh)] w-[min(24rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xl sm:right-6">
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-gray-100 px-3 py-2.5">
+            <h2 id="notices-title" className="ml-1 flex items-center gap-2 text-lg font-bold text-gray-900">
+              알림
+              {unread !== null && unread > 0 && <span className="rounded-full bg-blue-50 px-2 py-0.5 text-xs font-bold text-blue-700">{unread > 99 ? '99+' : unread}</span>}
+            </h2>
+            <div className="flex items-center gap-0.5">
+              <button type="button" className={smallButton} disabled={busy || !inbox || !unread} onClick={() => void mark(null)}>모두 읽음</button>
+              <button type="button" className={smallButton} disabled={busy} onClick={() => void load(0)}>새로고침</button>
+              <button type="button" aria-label="알림 닫기" onClick={() => { setOpen(false); trigger.current?.focus() }}
+                className="grid h-9 w-9 place-items-center rounded-lg text-gray-500 hover:bg-gray-100">
+                <svg aria-hidden="true" viewBox="0 0 20 20" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="m4 4 12 12M4 16 16 4" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <div role="alert" className="bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-900">
+              {error} <button type="button" disabled={busy} onClick={() => void load(page)} className="font-semibold underline">다시 시도</button>
+            </div>
+          )}
+          <div ref={list} aria-busy={busy} className="min-h-0 overflow-y-auto overscroll-contain">
+            {loading ? (
+              <p role="status" className="px-5 py-9 text-center text-sm text-gray-500">알림을 불러오는 중이에요.</p>
+            ) : inbox && inbox.items.length === 0 ? (
+              <div className="px-4 py-9 text-center">
+                <p className="text-sm font-bold text-gray-800">{page === 0 ? '아직 받은 알림이 없어요.' : '이 페이지에 남은 알림이 없어요.'}</p>
+                {page === 0 ? <p className="mt-2 text-xs leading-5 text-gray-500">내 덱이나 게시글에 새 댓글이 달리면 여기에 표시돼요.</p>
+                  : <button type="button" className={smallButton} onClick={() => void load(0)}>처음으로</button>}
+              </div>
+            ) : inbox && (
+              <ul className="divide-y divide-gray-100">
+                {inbox.items.map(item => (
+                  <li key={item.id} className={`flex items-center gap-1 px-3 py-1 ${item.read_at ? 'bg-white' : 'bg-blue-50/60'}`}>
+                    <a href={noticeUrl(item)} className="min-w-0 flex-1 rounded-lg px-1 py-3 hover:bg-blue-50 focus-visible:outline-blue-600"
+                      onClick={event => {
+                        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return
+                        if (saving || !item.read_at) {
+                          event.preventDefault()
+                          if (!saving) void mark(item, true)
+                        }
+                      }}>
+                      <span className="flex items-center gap-2 text-xs">
+                        <span className={item.read_at ? 'font-semibold text-gray-500' : 'font-bold text-blue-700'}>{noticeKinds[item.kind]}</span>
+                        {!item.read_at && <span className="h-1.5 w-1.5 rounded-full bg-blue-600"><span className="sr-only">읽지 않음</span></span>}
+                      </span>
+                      <span className="mt-1 block break-words text-sm font-semibold leading-5 text-gray-900">{item.title?.trim() || '제목 없음'}</span>
+                      <time dateTime={item.created_at} className="mt-1 block text-xs tabular-nums text-gray-500">{noticeTime.format(new Date(item.created_at))}</time>
+                    </a>
+                    {!item.read_at && (
+                      <button type="button" className={smallButton + ' shrink-0'} disabled={busy}
+                        aria-label={`${item.title || '알림'} 읽음 처리`} onClick={() => void mark(item)}>읽음</button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          {inbox && (page > 0 || inbox.has_more) && (
+            <div className="flex shrink-0 items-center justify-center gap-4 border-t border-gray-100 p-2">
+              <button type="button" disabled={busy || page === 0} className={smallButton} onClick={() => void load(page - 1)}>이전</button>
+              <span className="text-xs text-gray-600">{page + 1}페이지</span>
+              <button type="button" disabled={busy || !inbox.has_more} className={smallButton} onClick={() => void load(page + 1)}>다음</button>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  )
+}
+
 export default function Home() {
   const [decks, setDecks] = useState<Deck[]>([])
   const [nicknames, setNicknames] = useState<Record<string, string>>({})
@@ -369,7 +719,7 @@ export default function Home() {
   return (
     <div className="min-h-screen bg-[#F3F4F6] text-[#1F2937]">
       <header className="border-b border-gray-200 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
+        <div className="relative mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
           <a href="/" className="flex items-center gap-2 text-2xl font-extrabold tracking-tight text-blue-600">
             <span aria-hidden="true">📚</span> MyAnki
           </a>
@@ -381,7 +731,10 @@ export default function Home() {
             <a href="https://docs.ankiweb.net/" target="_blank" rel="noopener noreferrer" className="hover:text-blue-600">안키 가이드 ↗</a>
             <a href="https://apps.ankiweb.net/" target="_blank" rel="noopener noreferrer" className="rounded-lg bg-blue-50 px-3 py-2 text-blue-700 hover:bg-blue-100">안키 설치 ↗</a>
             <a href="/upload" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700">덱 업로드</a>
-            <AuthNav />
+            <div className="flex max-w-full flex-wrap items-center gap-2">
+              <NotificationBell />
+              <AuthNav />
+            </div>
           </nav>
         </div>
       </header>
