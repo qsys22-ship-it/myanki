@@ -63,6 +63,7 @@ function formatDate(value: string | null) {
 export default function AccountPage() {
   const router = useRouter()
 
+  const [accountTab, setAccountTab] = useState<"profile" | "uploads">("profile")
   const [userId, setUserId] = useState<string | null>(null)
   const [email, setEmail] = useState("")
   const [nickname, setNickname] = useState("")
@@ -558,12 +559,24 @@ export default function AccountPage() {
   return (
     <main className="min-h-screen bg-[#F3F4F6] px-4 py-12">
       <div className="mx-auto max-w-4xl space-y-8">
-        <section className="mx-auto max-w-xl rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
-          <Link href="/" className="text-2xl font-extrabold text-blue-600">
-            📚 MyAnki
-          </Link>
-
-          <h1 className="mt-8 text-2xl font-bold text-gray-900">내 계정</h1>
+        <header className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
+          <Link href="/" className="text-2xl font-extrabold text-blue-600">📚 MyAnki</Link>
+          <h1 className="mt-5 text-2xl font-bold text-gray-900">마이페이지</h1>
+          <p className="mt-2 text-sm text-gray-500">내 프로필과 공유한 덱을 관리하세요.</p>
+          {!loading && userId && (
+            <nav aria-label="마이페이지 메뉴" className="mt-6 flex flex-wrap gap-2 border-t border-gray-100 pt-4">
+              {([ ["profile", "내 프로필"], ["uploads", "내가 올린 덱"] ] as const).map(([tab, label]) => (
+                <button key={tab} type="button" aria-pressed={accountTab === tab} disabled={saving || editSaving}
+                  onClick={() => setAccountTab(tab)}
+                  className={`rounded-lg px-4 py-2.5 text-sm font-semibold disabled:opacity-60 ${accountTab === tab ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-blue-50"}`}>
+                  {label}
+                </button>
+              ))}
+            </nav>
+          )}
+        </header>
+        <section hidden={accountTab !== "profile"} className="mx-auto max-w-xl rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
+          <h2 className="text-xl font-bold text-gray-900">내 프로필</h2>
           <p className="mt-2 text-sm text-gray-500">
             MyAnki에서 사용할 프로필을 관리하세요.
           </p>
@@ -654,7 +667,7 @@ export default function AccountPage() {
         </section>
 
         {!loading && userId && (
-          <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
+          <section hidden={accountTab !== "uploads"} className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-xl font-bold text-gray-900">내가 올린 덱</h2>
