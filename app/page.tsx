@@ -63,11 +63,22 @@ const deckDateFormat = new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 
+// decks.created_at에 시간대가 없으면 UTC로 해석합니다.
+// 이미 Z나 오프셋이 붙은 값은 그 시각을 그대로 사용합니다.
+function deckTime(value?: string | null) {
+  const raw = value?.trim()
+  if (!raw) return NaN
+  const parts = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}(?::?\d{2})?)?$/i.exec(raw)
+  if (!parts) return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? Date.parse(raw) : NaN
+  const [, day, time, fraction = '', offset = 'Z'] = parts
+  const ms = fraction.slice(0, 3).padEnd(3, '0')
+  const zone = offset.length === 3 ? offset + ':00' : offset.toUpperCase()
+  return Date.parse(`${day}T${time}.${ms}${zone}`)
+}
+
 function dateLabel(value?: string | null) {
-  if (!value) return '—'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return '—'
-  return deckDateFormat.format(date)
+  const time = deckTime(value)
+  return Number.isFinite(time) ? deckDateFormat.format(time) : '—'
 }
 
 function metricLabel(value?: number | null) {
@@ -81,8 +92,8 @@ function metricValue(value?: number | null) {
 }
 
 function newestFirst(a: Deck, b: Deck) {
-  const aTime = Date.parse(a.created_at ?? '')
-  const bTime = Date.parse(b.created_at ?? '')
+  const aTime = deckTime(a.created_at)
+  const bTime = deckTime(b.created_at)
   const difference = (Number.isFinite(bTime) ? bTime : 0) - (Number.isFinite(aTime) ? aTime : 0)
   return difference || String(a.id).localeCompare(String(b.id))
 }
