@@ -21,7 +21,13 @@ type UploadRecord = {
 }
 
 type DeckVisibility = "public" | "not_public" | "unknown" | "not_published"
-type MyUpload = UploadRecord & { visibility: DeckVisibility }
+type DeckStats = { view_count: number | string | null; download_count: number | string | null }
+type MyUpload = UploadRecord & { visibility: DeckVisibility; stats?: DeckStats }
+
+function formatCount(value: number | string | null | undefined) {
+  if (value == null || !/^\d+$/.test(String(value))) return "확인 불가"
+  return BigInt(value).toLocaleString("ko-KR") + "회"
+}
 type PreviewImage = { slot: number; signedUrl: string; source: string }
 type PreviewUpdate = { slot: number; action: "upload" | "delete"; file?: File }
 const PREVIEW_SLOTS = [1, 2, 3, 4, 5] as const
@@ -215,15 +221,27 @@ export default function AccountPage() {
         // 관리자가 공개 중지한 덱은 상세 페이지 링크를 제공하지 않습니다.
         let publicDeckIds: Set<string> | null = new Set()
 
+        const statsById = new Map<string, DeckStats>()
         if (deckIds.length > 0) {
-          const { data: publishedDecks, error: decksError } = await supabase
+          const metrics = await supabase
             .from("decks")
-            .select("id, is_published")
+            .select("id, is_published, view_count, download_count")
             .in("id", deckIds)
             .eq("is_published", true)
 
           if (!active) return
 
+          // 통계 열을 읽을 수 없는 경우에도 기존 공개 상태 확인과 수정 기능을 유지합니다.
+          if (!metrics.error) {
+            for (const deck of metrics.data ?? []) {
+              statsById.set(String(deck.id), deck)
+            }
+          }
+          const { data: publishedDecks, error: decksError } = metrics.error
+            ? await supabase.from("decks").select("id, is_published")
+                .in("id", deckIds).eq("is_published", true)
+            : metrics
+          if (!active) return
           if (decksError) {
             publicDeckIds = null
             setUploadsError("업로드 목록은 불러왔지만 일부 덱의 공개 상태를 확인하지 못했습니다.")
@@ -236,12 +254,13 @@ export default function AccountPage() {
 
         setMyUploads(uploads.map((upload) => ({
           ...upload,
+          stats: statsById.get(String(upload.published_deck_id)),
           visibility:
             upload.status !== "published"
               ? "not_published"
               : !upload.published_deck_id || publicDeckIds === null
                 ? "unknown"
-                : publicDeckIds.has(upload.published_deck_id)
+                : publicDeckIds.has(String(upload.published_deck_id))
                   ? "public"
                   : "not_public",
         })))
@@ -727,6 +746,19 @@ export default function AccountPage() {
                           {label}
                         </span>
                       </div>
+
+                      {isPublic && (
+                        <dl className="mt-3 flex flex-wrap gap-x-6 gap-y-2 rounded-lg bg-gray-50 px-3 py-2.5 text-sm tabular-nums">
+                          <div className="flex items-center gap-2">
+                            <dt className="text-gray-600">조회수</dt>
+                            <dd className="font-semibold text-gray-900">{formatCount(upload.stats?.view_count)}</dd>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <dt className="text-gray-600">다운로드</dt>
+                            <dd className="font-semibold text-blue-700">{formatCount(upload.stats?.download_count)}</dd>
+                          </div>
+                        </dl>
+                      )}
 
                       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-3">
                         {isPublic && upload.published_deck_id ? (
