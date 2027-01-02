@@ -66,10 +66,138 @@ function formatDate(value: string | null) {
   return new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium" }).format(date)
 }
 
+const LIKES_PER_PAGE = 10
+
+type LikedDeck = {
+  id: string
+  title: string
+  category: string | null
+  likedAt: string
+}
+
+type LikesResult =
+  | { status: "ready"; items: LikedDeck[]; hasNext: boolean }
+  | { status: "error" }
+
+// 이 탭을 열었을 때만 로그인한 회원의 권한으로 읽습니다.
+function LikedDecks({ userId }: { userId: string }) {
+  const [request, setRequest] = useState({ page: 0 })
+  const [result, setResult] = useState<LikesResult | null>(null)
+
+  function loadPage(page: number) {
+    setResult(null)
+    setRequest({ page })
+  }
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const start = request.page * LIKES_PER_PAGE
+
+    async function loadLikes() {
+      try {
+        // 공개 덱만 먼저 걸러야 비공개 덱 때문에 페이지가 비지 않습니다.
+        // range의 끝 번호도 포함되므로 한 건 더 받아 다음 페이지 유무를 확인합니다.
+        const { data, error } = await supabase
+          .from("deck_likes")
+          .select("deck_id, created_at, decks!inner(id, title, category, is_published)")
+          .eq("user_id", userId)
+          .eq("decks.is_published", true)
+          .order("created_at", { ascending: false })
+          .order("deck_id", { ascending: false })
+          .range(start, start + LIKES_PER_PAGE)
+          .abortSignal(controller.signal)
+
+        if (controller.signal.aborted) return
+        if (error || !data) throw new Error("likes_query_failed")
+
+        const items: LikedDeck[] = []
+        for (const row of data.slice(0, LIKES_PER_PAGE)) {
+          const deck = Array.isArray(row.decks) ? row.decks[0] : row.decks
+          if (!deck || deck.is_published !== true || deck.id !== row.deck_id) continue
+          items.push({
+            id: row.deck_id,
+            title: deck.title || "제목 없는 덱",
+            category: deck.category,
+            likedAt: row.created_at,
+          })
+        }
+        setResult({ status: "ready", items, hasNext: data.length > LIKES_PER_PAGE })
+      } catch {
+        if (!controller.signal.aborted) setResult({ status: "error" })
+      }
+    }
+
+    void loadLikes()
+    return () => controller.abort()
+  }, [userId, request])
+
+  return (
+    <section aria-labelledby="likes-heading" className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id="likes-heading" className="text-xl font-bold text-gray-900">좋아요 보관함</h2>
+        <button type="button" disabled={!result} onClick={() => loadPage(0)}
+          className="rounded-lg border border-gray-200 px-3 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+          새로고침
+        </button>
+      </div>
+      <p className="mt-2 text-sm text-gray-500">공개 중인 덱을 최근에 좋아요를 누른 순서로 보여드려요.</p>
+
+      {!result ? (
+        <p role="status" className="mt-6 text-sm text-gray-500">좋아요를 누른 덱을 불러오는 중이에요.</p>
+      ) : result.status === "error" ? (
+        <div role="alert" className="mt-6 rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
+          좋아요 보관함을 불러오지 못했어요.
+          <button type="button" onClick={() => loadPage(request.page)} className="ml-2 font-semibold underline">다시 시도</button>
+        </div>
+      ) : result.items.length === 0 ? (
+        <div className="mt-6 rounded-xl border border-dashed border-gray-200 px-4 py-8 text-center">
+          {request.page === 0 ? (
+            <>
+              <p className="font-semibold text-gray-800">보관함에 표시할 공개 덱이 없어요.</p>
+              <p className="mt-2 text-sm text-gray-500">덱 상세 페이지에서 좋아요를 누르면 여기에 모여요.</p>
+              <Link href="/#decks" className="mt-4 inline-block text-sm font-semibold text-blue-700 hover:underline">덱 둘러보기 →</Link>
+            </>
+          ) : (
+            <button type="button" onClick={() => loadPage(0)} className="font-semibold text-blue-700">목록이 바뀌었어요. 처음으로 돌아가기</button>
+          )}
+        </div>
+      ) : (
+        <>
+          <ul className="mt-5 divide-y divide-gray-100 border-y border-gray-100">
+            {result.items.map((deck) => (
+              <li key={deck.id}>
+                <Link href={`/decks/${encodeURIComponent(deck.id)}`} prefetch={false}
+                  className="group flex items-center justify-between gap-3 rounded-lg px-2 py-4 hover:bg-blue-50 focus-visible:outline-blue-600">
+                  <div className="min-w-0">
+                    <p className="break-words font-semibold text-gray-900 group-hover:text-blue-700">{deck.title}</p>
+                    <p className="mt-1.5 break-words text-xs text-gray-500">
+                      {deck.category || "기타"} · 좋아요 누른 날 {formatDate(deck.likedAt)}
+                    </p>
+                  </div>
+                  <span aria-hidden="true" className="shrink-0 text-blue-600">→</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+          {(request.page > 0 || result.hasNext) && (
+            <nav aria-label="좋아요 보관함 페이지" className="mt-5 flex items-center justify-center gap-4 text-sm">
+              <button type="button" disabled={request.page === 0} onClick={() => loadPage(request.page - 1)}
+                className="rounded-lg border px-3 py-2 font-medium text-blue-700 disabled:text-gray-400">이전</button>
+              <span aria-live="polite" className="text-gray-700">{request.page + 1}페이지</span>
+              <button type="button" disabled={!result.hasNext} onClick={() => loadPage(request.page + 1)}
+                className="rounded-lg border px-3 py-2 font-medium text-blue-700 disabled:text-gray-400">다음</button>
+            </nav>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
 export default function AccountPage() {
   const router = useRouter()
 
-  const [accountTab, setAccountTab] = useState<"profile" | "uploads">("profile")
+  const [accountTab, setAccountTab] = useState<"profile" | "uploads" | "likes">("profile")
   const [userId, setUserId] = useState<string | null>(null)
   const [email, setEmail] = useState("")
   const [nickname, setNickname] = useState("")
@@ -280,6 +408,19 @@ export default function AccountPage() {
       active = false
     }
   }, [router])
+
+  // 다른 탭에서 로그아웃하거나 계정을 바꾸면 이전 회원의 화면을 남기지 않습니다.
+  useEffect(() => {
+    if (!userId) return
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || (event === "INITIAL_SESSION" && !session)) {
+        window.location.replace("/login")
+      } else if (session && session.user.id !== userId) {
+        window.location.replace("/account")
+      }
+    })
+    return () => subscription.unsubscribe()
+  }, [userId])
 
   async function handleSave(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -581,19 +722,22 @@ export default function AccountPage() {
         <header className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
           <Link href="/" className="text-2xl font-extrabold text-blue-600">📚 MyAnki</Link>
           <h1 className="mt-5 text-2xl font-bold text-gray-900">마이페이지</h1>
-          <p className="mt-2 text-sm text-gray-500">내 프로필과 공유한 덱을 관리하세요.</p>
+          <p className="mt-2 text-sm text-gray-500">프로필을 관리하고 내가 올린 덱과 좋아요를 누른 덱을 확인하세요.</p>
           {!loading && userId && (
-            <nav aria-label="마이페이지 메뉴" className="mt-6 flex flex-wrap gap-2 border-t border-gray-100 pt-4">
-              {([ ["profile", "내 프로필"], ["uploads", "내가 올린 덱"] ] as const).map(([tab, label]) => (
+            <nav aria-label="마이페이지 메뉴" className="mt-6 grid grid-cols-3 gap-1.5 border-t border-gray-100 pt-4 sm:flex sm:gap-2">
+              {([["profile", "내 프로필"], ["uploads", "내가 올린 덱"], ["likes", "좋아요 보관함"]] as const).map(([tab, label]) => (
                 <button key={tab} type="button" aria-pressed={accountTab === tab} disabled={saving || editSaving}
                   onClick={() => setAccountTab(tab)}
-                  className={`rounded-lg px-4 py-2.5 text-sm font-semibold disabled:opacity-60 ${accountTab === tab ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-blue-50"}`}>
+                  className={`rounded-lg px-1 py-3 text-xs font-semibold leading-5 [word-break:keep-all] disabled:opacity-60 sm:px-4 sm:text-sm ${accountTab === tab ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-blue-50"}`}>
                   {label}
                 </button>
               ))}
             </nav>
           )}
         </header>
+        {!loading && userId && accountTab === "likes" && (
+          <LikedDecks key={userId} userId={userId} />
+        )}
         <section hidden={accountTab !== "profile"} className="mx-auto max-w-xl rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
           <h2 className="text-xl font-bold text-gray-900">내 프로필</h2>
           <p className="mt-2 text-sm text-gray-500">
