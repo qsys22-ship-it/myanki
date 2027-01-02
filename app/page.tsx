@@ -58,11 +58,16 @@ function matchesCategory(deck: Deck, selected: string) {
   return category.includes(selected.toLowerCase())
 }
 
+// 덱 상세 페이지와 동일하게 접속 지역에 관계없이 한국 날짜로 표시합니다.
+const deckDateFormat = new Intl.DateTimeFormat('ko-KR', {
+  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+
 function dateLabel(value?: string | null) {
   if (!value) return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '—'
-  return new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(date)
+  return deckDateFormat.format(date)
 }
 
 function metricLabel(value?: number | null) {
