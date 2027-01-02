@@ -5,7 +5,7 @@ import { ReportButton } from "./ReportDeckButton"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createClient, type Session } from "@supabase/supabase-js"
 
-// app/decks/[id]/DeckComments.tsx
+// app/decks/[id]/DeckComments.tsx · MyAnki 155-4-1
 type CommentItem = {
   id: string
   nickname: string
@@ -108,6 +108,42 @@ function Editor({ value, onChange, onSave, onCancel, busy, saving, original }: {
 
 export default function DeckComments({ deckId }: { deckId: string }) {
   const [account, setAccount] = useState<string | null | undefined>(undefined)
+  const section = useRef<HTMLElement>(null)
+
+  // 알림의 #comments 링크로 들어왔을 때만, 댓글과 미리보기의 초기 높이 변화를 반영합니다.
+  useEffect(() => {
+    const target = section.current
+    if (!target || window.location.hash !== "#comments") return
+    let frame = 0
+    let timer = 0
+    let observer: ResizeObserver | undefined
+    const inputs = ["wheel", "touchstart", "pointerdown", "keydown", "hashchange", "pagehide"]
+
+    function stop() {
+      window.cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+      observer?.disconnect()
+      for (const event of inputs) window.removeEventListener(event, stop, true)
+    }
+    const align = () => {
+      window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(() => {
+        if (!target.isConnected || window.location.hash !== "#comments") return
+        target.scrollIntoView({ block: "start", behavior: "instant" })
+      })
+    }
+
+    // 직접 스크롤하거나 버튼을 누르는 순간부터 사용자가 선택한 위치를 유지합니다.
+    for (const event of inputs) window.addEventListener(event, stop, { capture: true, passive: true })
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(align)
+      observer.observe(target)
+      if (target.parentElement) observer.observe(target.parentElement)
+    }
+    align()
+    timer = window.setTimeout(stop, 8000)
+    return stop
+  }, [deckId])
 
   useEffect(() => {
     let live = true
@@ -141,11 +177,18 @@ export default function DeckComments({ deckId }: { deckId: string }) {
     }
   }, [])
 
+  // 로그인 상태를 확인하는 동안에도 같은 위치에 이동 지점을 둡니다.
   // 덱이나 계정이 바뀌면 이전 작성자의 초안과 수정 권한을 함께 초기화합니다.
-  if (account === undefined) {
-    return <section role="status" className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-500 sm:p-8">댓글을 불러오는 중이에요…</section>
-  }
-  return <Thread key={deckId + "/" + (account ?? "guest")} deckId={deckId.toLowerCase()} account={account} onAccount={setAccount} />
+  return (
+    <section ref={section} id="comments" aria-label="덱 댓글"
+      className="scroll-mt-4 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
+      {account === undefined ? (
+        <p role="status" className="text-sm text-gray-500">댓글을 불러오는 중이에요…</p>
+      ) : (
+        <Thread key={deckId + "/" + (account ?? "guest")} deckId={deckId.toLowerCase()} account={account} onAccount={setAccount} />
+      )}
+    </section>
+  )
 }
 
 function Thread({ deckId, account, onAccount }: {
@@ -286,8 +329,7 @@ function Thread({ deckId, account, onAccount }: {
   )
 
   return (
-    <section id="comments" aria-label="덱 댓글"
-      className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
+    <>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2 ref={heading} tabIndex={-1} className="flex scroll-mt-6 items-center gap-2 text-lg font-bold text-gray-900">
           댓글
@@ -395,6 +437,6 @@ function Thread({ deckId, account, onAccount }: {
             onClick={() => void run(page + 1, undefined, true)}>다음</button>
         </nav>
       )}
-    </section>
+    </>
   )
 }
