@@ -76,17 +76,46 @@ type LikedDeck = {
 }
 
 type LikesResult =
-  | { status: "ready"; items: LikedDeck[]; hasNext: boolean }
+  | { status: "ready"; items: LikedDeck[]; hasNext: boolean; total: number | null }
   | { status: "error" }
 
-// 이 탭을 열었을 때만 로그인한 회원의 권한으로 읽습니다.
-function LikedDecks({ userId }: { userId: string }) {
-  const [request, setRequest] = useState({ page: 0 })
-  const [result, setResult] = useState<LikesResult | null>(null)
+type LikesRequest = {
+  page: number
+  term: string
+  oldestFirst: boolean
+}
 
-  function loadPage(page: number) {
+// 내 좋아요와 공개 상태, 제목 조건을 모두 적용한 뒤 10개씩 나눕니다.
+function LikedDecks({ userId }: { userId: string }) {
+  const [draft, setDraft] = useState("")
+  const [request, setRequest] = useState<LikesRequest>({ page: 0, term: "", oldestFirst: false })
+  const [result, setResult] = useState<LikesResult | null>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  function load(changes: Partial<LikesRequest> = {}) {
     setResult(null)
-    setRequest({ page })
+    setRequest(current => ({ ...current, ...changes }))
+  }
+
+  function changePage(page: number) {
+    load({ page })
+    headingRef.current?.focus({ preventScroll: true })
+    headingRef.current?.scrollIntoView({ block: "start" })
+  }
+
+  function search(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const term = draft.trim()
+    setDraft(term)
+    load({ term, page: 0 })
+    inputRef.current?.blur()
+  }
+
+  function clearSearch() {
+    setDraft("")
+    if (request.term) load({ term: "", page: 0 })
+    inputRef.current?.focus()
   }
 
   useEffect(() => {
@@ -95,15 +124,22 @@ function LikedDecks({ userId }: { userId: string }) {
 
     async function loadLikes() {
       try {
-        // 공개 덱만 먼저 걸러야 비공개 덱 때문에 페이지가 비지 않습니다.
-        // range의 끝 번호도 포함되므로 한 건 더 받아 다음 페이지 유무를 확인합니다.
-        const { data, error } = await supabase
+        const query = supabase
           .from("deck_likes")
-          .select("deck_id, created_at, decks!inner(id, title, category, is_published)")
+          .select("deck_id, created_at, decks!inner(id, title, category, is_published)", { count: "exact" })
           .eq("user_id", userId)
           .eq("decks.is_published", true)
-          .order("created_at", { ascending: false })
-          .order("deck_id", { ascending: false })
+
+        if (request.term) {
+          // C++, [JLPT], 100% 등 특수문자까지 제목에 입력한 그대로 찾습니다.
+          const literal = request.term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          query.filter("decks.title", "imatch", literal)
+        }
+
+        // 동시각에 누른 좋아요도 순서를 유지합니다. 총 개수가 없을 때를 위해 한 건 더 읽습니다.
+        const { data, error, count } = await query
+          .order("created_at", { ascending: request.oldestFirst })
+          .order("deck_id", { ascending: request.oldestFirst })
           .range(start, start + LIKES_PER_PAGE)
           .abortSignal(controller.signal)
 
@@ -121,7 +157,7 @@ function LikedDecks({ userId }: { userId: string }) {
             likedAt: row.created_at,
           })
         }
-        setResult({ status: "ready", items, hasNext: data.length > LIKES_PER_PAGE })
+        setResult({ status: "ready", items, total: count, hasNext: data.length > LIKES_PER_PAGE })
       } catch {
         if (!controller.signal.aborted) setResult({ status: "error" })
       }
@@ -131,61 +167,130 @@ function LikedDecks({ userId }: { userId: string }) {
     return () => controller.abort()
   }, [userId, request])
 
+  const total = result?.status === "ready" ? result.total : null
+  const totalPages = total === null ? null : Math.ceil(total / LIKES_PER_PAGE)
+
   return (
-    <section aria-labelledby="likes-heading" className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 id="likes-heading" className="text-xl font-bold text-gray-900">좋아요 보관함</h2>
-        <button type="button" disabled={!result} onClick={() => loadPage(0)}
-          className="rounded-lg border border-gray-200 px-3 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+    <section aria-labelledby="likes-heading" className="rounded-2xl border border-gray-200 bg-white p-4 shadow-sm sm:p-8">
+      <div className="flex items-center justify-between gap-2">
+        <h2 ref={headingRef} id="likes-heading" tabIndex={-1}
+          className="flex scroll-mt-8 items-center gap-2 text-lg font-bold text-gray-900 outline-none sm:text-xl">
+          <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5 fill-blue-600">
+            <path d="M12 21 3.7 13C-2.6 6.6 5.4-1.2 12 5.2 18.6-1.2 26.6 6.6 20.3 13Z" />
+          </svg>
+          좋아요 보관함
+        </h2>
+        <button type="button" disabled={!result} onClick={() => load({ page: 0 })}
+          className="flex min-h-10 items-center gap-1.5 rounded-lg px-1 text-xs font-medium text-gray-600 hover:text-blue-700 disabled:opacity-50 sm:text-sm">
+          <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M20 11a8 8 0 1 0-2 6.5M20 4v7h-7" />
+          </svg>
           새로고침
         </button>
       </div>
-      <p className="mt-2 text-sm text-gray-500">공개 중인 덱을 최근에 좋아요를 누른 순서로 보여드려요.</p>
+      <p className="mt-1 text-sm text-gray-500">좋아요를 누른 덱 중 공개된 덱만 보여요.</p>
+
+      <form role="search" aria-label="좋아요 보관함 검색" onSubmit={search} className="mt-5 flex gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-gray-300 bg-white pl-3 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-100">
+          <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5 shrink-0 text-gray-400" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" />
+          </svg>
+          <input ref={inputRef} type="text" enterKeyHint="search" aria-label="덱 제목 검색" placeholder="덱 제목 검색"
+            maxLength={100} value={draft} onChange={event => setDraft(event.target.value)}
+            className="h-11 min-w-0 flex-1 bg-transparent text-base text-gray-900 outline-none placeholder:text-gray-400 sm:text-sm" />
+          {(draft || request.term) && (
+            <button type="button" aria-label="검색어 지우기" onClick={clearSearch}
+              className="grid h-11 w-10 shrink-0 place-items-center rounded-lg text-gray-500 hover:text-blue-700">
+              <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <path d="m5 5 14 14M19 5 5 19" />
+              </svg>
+            </button>
+          )}
+        </div>
+        <button type="submit" className="shrink-0 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-700 sm:px-6">검색</button>
+      </form>
+
+      <div className="my-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+        <p role="status" className="min-w-0 flex-1 break-words text-gray-600">
+          {!result ? "불러오는 중…" : result.status === "error" ? "조회 실패" : (
+            <>
+              {request.term ? <><span className="font-medium text-gray-900">‘{request.term}’</span> 검색 결과</> : "전체"}
+              {total !== null && <strong className="ml-1 text-blue-700">{total.toLocaleString("ko-KR")}개</strong>}
+            </>
+          )}
+        </p>
+        <select aria-label="좋아요 날짜 정렬" value={request.oldestFirst ? "oldest" : "newest"}
+          onChange={event => load({ oldestFirst: event.target.value === "oldest", page: 0 })}
+          className="h-10 rounded-lg border border-gray-200 bg-white px-2 text-sm font-medium text-gray-700 focus:border-blue-500">
+          <option value="newest">최근 좋아요순</option>
+          <option value="oldest">오래된 좋아요순</option>
+        </select>
+      </div>
 
       {!result ? (
-        <p role="status" className="mt-6 text-sm text-gray-500">좋아요를 누른 덱을 불러오는 중이에요.</p>
+        <div aria-hidden="true" className="space-y-4 border-t border-gray-100 py-4 motion-safe:animate-pulse">
+          {[1, 2, 3].map(i => <div key={i} className="h-12 rounded-lg bg-gray-50" />)}
+        </div>
       ) : result.status === "error" ? (
-        <div role="alert" className="mt-6 rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
+        <div role="alert" className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
           좋아요 보관함을 불러오지 못했어요.
-          <button type="button" onClick={() => loadPage(request.page)} className="ml-2 font-semibold underline">다시 시도</button>
+          <button type="button" onClick={() => load()} className="ml-2 font-semibold underline">다시 시도</button>
         </div>
       ) : result.items.length === 0 ? (
-        <div className="mt-6 rounded-xl border border-dashed border-gray-200 px-4 py-8 text-center">
-          {request.page === 0 ? (
+        <div className="rounded-xl border border-dashed border-gray-200 bg-gray-50 px-4 py-10 text-center">
+          {request.page > 0 ? (
+            <button type="button" onClick={() => changePage(0)} className="font-semibold text-blue-700">목록이 바뀌었어요. 처음으로 돌아가기</button>
+          ) : request.term ? (
+            <>
+              <p className="font-semibold text-gray-900">검색어와 일치하는 덱이 없어요.</p>
+              <button type="button" onClick={clearSearch} className="mt-3 rounded-lg px-3 py-2 text-sm font-semibold text-blue-700 hover:underline">보관함 전체 보기</button>
+            </>
+          ) : (
             <>
               <p className="font-semibold text-gray-800">보관함에 표시할 공개 덱이 없어요.</p>
               <p className="mt-2 text-sm text-gray-500">덱 상세 페이지에서 좋아요를 누르면 여기에 모여요.</p>
-              <Link href="/#decks" className="mt-4 inline-block text-sm font-semibold text-blue-700 hover:underline">덱 둘러보기 →</Link>
+              <Link href="/#decks" className="mt-4 inline-block rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700">덱 둘러보기</Link>
             </>
-          ) : (
-            <button type="button" onClick={() => loadPage(0)} className="font-semibold text-blue-700">목록이 바뀌었어요. 처음으로 돌아가기</button>
           )}
         </div>
       ) : (
         <>
-          <ul className="mt-5 divide-y divide-gray-100 border-y border-gray-100">
-            {result.items.map((deck) => (
-              <li key={deck.id}>
-                <Link href={`/decks/${encodeURIComponent(deck.id)}`} prefetch={false}
-                  className="group flex items-center justify-between gap-3 rounded-lg px-2 py-4 hover:bg-blue-50 focus-visible:outline-blue-600">
-                  <div className="min-w-0">
-                    <p className="break-words font-semibold text-gray-900 group-hover:text-blue-700">{deck.title}</p>
-                    <p className="mt-1.5 break-words text-xs text-gray-500">
-                      {deck.category || "기타"} · 좋아요 누른 날 {formatDate(deck.likedAt)}
-                    </p>
-                  </div>
-                  <span aria-hidden="true" className="shrink-0 text-blue-600">→</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <div className="overflow-hidden rounded-xl border border-gray-200">
+            <div aria-hidden="true" className="hidden grid-cols-[8rem_minmax(0,1fr)_7rem_1rem] gap-4 border-b border-gray-200 bg-gray-50 px-4 py-3 text-xs font-semibold text-gray-600 md:grid">
+              <span>카테고리</span><span>덱 제목</span><span className="text-right">좋아요 누른 날</span>
+            </div>
+            <ul className="divide-y divide-gray-100">
+              {result.items.map(deck => (
+                <li key={deck.id}>
+                  <Link href={`/decks/${encodeURIComponent(deck.id)}`} prefetch={false}
+                    className="group grid grid-cols-[minmax(0,1fr)_1rem] items-center gap-x-2 gap-y-2 px-3 py-4 hover:bg-blue-50/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 md:grid-cols-[8rem_minmax(0,1fr)_7rem_1rem] md:gap-4 md:px-4">
+                    <span className="max-w-full justify-self-start break-words rounded-md bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">
+                      {deck.category || "기타"}
+                    </span>
+                    <span className="col-start-1 row-start-2 min-w-0 break-words text-[15px] font-semibold leading-6 text-gray-900 group-hover:text-blue-700 md:col-start-2 md:row-start-1 md:text-base">
+                      {deck.title}
+                    </span>
+                    <span className="col-start-1 row-start-3 text-xs tabular-nums text-gray-500 md:col-start-3 md:row-start-1 md:text-right md:text-sm">
+                      <span className="md:sr-only">좋아요 누른 날 </span>{formatDate(deck.likedAt)}
+                    </span>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+                      className="col-start-2 row-span-3 row-start-1 h-4 w-4 text-gray-400 group-hover:text-blue-600 md:col-start-4 md:row-span-1 md:row-start-1">
+                      <path d="m9 5 7 7-7 7" />
+                    </svg>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
           {(request.page > 0 || result.hasNext) && (
             <nav aria-label="좋아요 보관함 페이지" className="mt-5 flex items-center justify-center gap-4 text-sm">
-              <button type="button" disabled={request.page === 0} onClick={() => loadPage(request.page - 1)}
-                className="rounded-lg border px-3 py-2 font-medium text-blue-700 disabled:text-gray-400">이전</button>
-              <span aria-live="polite" className="text-gray-700">{request.page + 1}페이지</span>
-              <button type="button" disabled={!result.hasNext} onClick={() => loadPage(request.page + 1)}
-                className="rounded-lg border px-3 py-2 font-medium text-blue-700 disabled:text-gray-400">다음</button>
+              <button type="button" disabled={request.page === 0} onClick={() => changePage(request.page - 1)}
+                className="min-h-11 rounded-lg border px-4 font-medium text-blue-700 hover:bg-blue-50 disabled:text-gray-400">이전</button>
+              <span aria-live="polite" className="tabular-nums text-gray-700">
+                {request.page + 1}{totalPages ? ` / ${totalPages}` : "페이지"}
+              </span>
+              <button type="button" disabled={!result.hasNext} onClick={() => changePage(request.page + 1)}
+                className="min-h-11 rounded-lg border px-4 font-medium text-blue-700 hover:bg-blue-50 disabled:text-gray-400">다음</button>
             </nav>
           )}
         </>
@@ -717,14 +822,14 @@ export default function AccountPage() {
   }
 
   return (
-    <main className="min-h-screen bg-[#F3F4F6] px-4 py-12">
-      <div className="mx-auto max-w-4xl space-y-8">
-        <header className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm sm:p-8">
+    <main className="min-h-screen bg-[#F3F4F6] px-3 py-5 sm:px-4 sm:py-12">
+      <div className="mx-auto max-w-4xl space-y-4 sm:space-y-8">
+        <header className="rounded-2xl border border-gray-200 bg-white p-4 shadow-sm sm:p-8">
           <Link href="/" className="text-2xl font-extrabold text-blue-600">📚 MyAnki</Link>
-          <h1 className="mt-5 text-2xl font-bold text-gray-900">마이페이지</h1>
-          <p className="mt-2 text-sm text-gray-500">프로필을 관리하고 내가 올린 덱과 좋아요를 누른 덱을 확인하세요.</p>
+          <h1 className="mt-3 text-xl font-bold text-gray-900 sm:mt-5 sm:text-2xl">마이페이지</h1>
+          <p className="mt-2 hidden text-sm text-gray-500 sm:block">프로필을 관리하고 내가 올린 덱과 좋아요를 누른 덱을 확인하세요.</p>
           {!loading && userId && (
-            <nav aria-label="마이페이지 메뉴" className="mt-6 grid grid-cols-3 gap-1.5 border-t border-gray-100 pt-4 sm:flex sm:gap-2">
+            <nav aria-label="마이페이지 메뉴" className="mt-4 grid grid-cols-3 gap-1.5 border-t border-gray-100 pt-3 sm:mt-6 sm:flex sm:gap-2 sm:pt-4">
               {([["profile", "내 프로필"], ["uploads", "내가 올린 덱"], ["likes", "좋아요 보관함"]] as const).map(([tab, label]) => (
                 <button key={tab} type="button" aria-pressed={accountTab === tab} disabled={saving || editSaving}
                   onClick={() => setAccountTab(tab)}
